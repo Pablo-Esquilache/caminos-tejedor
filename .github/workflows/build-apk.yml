@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build Android Debug APK
+    name: Build Android Release APK
     runs-on: ubuntu-latest
 
     env:
@@ -79,11 +79,37 @@ jobs:
           ]
           EOF
 
-      - name: Build Android APK (Debug)
+      - name: Validate Release Signing Secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "ERROR: Faltan secrets de firma Android (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD)."
+            exit 1
+          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > /tmp/release.jks
+          keytool -list -keystore /tmp/release.jks -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" > /dev/null
+          echo "Keystore verificado correctamente."
+
+      - name: Build Android APK (Release)
+        env:
+          ANDROID_KEYSTORE_PATH: /tmp/release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_VERSION_CODE: ${{ github.run_number + 10 }}
+          ANDROID_VERSION_NAME: 1.1.${{ github.run_number }}
         run: |
           cd apps/mobile/android
-          ./gradlew assembleDebug --no-daemon --refresh-dependencies --stacktrace 2>&1 | tee /tmp/gradle_output.txt
+          ./gradlew assembleRelease --no-daemon --refresh-dependencies --stacktrace 2>&1 | tee /tmp/gradle_output.txt
           test ${PIPESTATUS[0]} -eq 0
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f /tmp/release.jks
 
       - name: Push Build Log to Debug Branch
         if: always()
@@ -96,18 +122,24 @@ jobs:
           git commit -m "ci: log de compilacion gradle [skip ci]" || true
           git push -f origin build-log
 
-      - name: Locate and Prepare APK
+      - name: Locate and Verify Signed APK
         run: |
           mkdir -p dist-apk
-          find apps/mobile/android -name "*.apk" -type f -exec cp {} dist-apk/app-debug.apk \;
-          echo "Found APK:"
+          APK_SRC=$(find apps/mobile/android/app/build/outputs/apk/release -name "*.apk" -type f | head -n 1)
+          if [ -z "$APK_SRC" ]; then
+            echo "ERROR: No se encontró el APK release compilado."
+            exit 1
+          fi
+          cp "$APK_SRC" dist-apk/caminos-rurales.apk
+          APKSIGNER=$(ls -1 "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --verbose --print-certs dist-apk/caminos-rurales.apk
           ls -lh dist-apk/
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: caminos-rurales-tejedor-apk
-          path: dist-apk/app-debug.apk
+          name: caminos-rurales-apk
+          path: dist-apk/caminos-rurales.apk
           retention-days: 30
 
       - name: Create or Update GitHub Release
@@ -115,17 +147,14 @@ jobs:
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/apk-')
         with:
           tag_name: v1.0.0-apk
-          name: "Caminos Rurales Carlos Tejedor — APK Android"
+          name: "Caminos Rurales — APK Android"
           body: |
-            ### Instalador Nativo Android (.apk)
-            Descargá el archivo **`app-debug.apk`** adjunto en tu teléfono Android para probar la grabación de caminos con GPS en segundo plano y pantalla apagada.
-            
-            **Novedades en esta versión:**
-            * Módulo completo de Operario (`Mis Tareas`, intervenciones programadas y espontáneas, fotos y GPS en segundo plano).
-            * Identidad visual "Círculo Territorial", paleta Verde Tejedor/Tosca y tipografía Manrope.
-            * Compresión de fotos optimizada en memoria (sin decodificar imágenes de 48-108 MP completas en RAM).
-            * Buffer GPS nativo en pantalla bloqueada con Foreground Service, filtro anti-jitter y desanillado de lazos.
-            * Mapa móvil enfocado en la Red Consolidada y barra inferior del operario centrada.
-          files: dist-apk/app-debug.apk
+            ### Instalador Nativo Android (.apk) — Firma Definitiva
+            Descargá **`caminos-rurales.apk`** en tu teléfono Android.
+
+            **Actualizaciones:**
+            * Si tenías instalada una versión anterior de prueba (`app-debug.apk`), **sincronizá primero tus datos pendientes** y desinstalala una única vez antes de instalar este APK.
+            * A partir de esta versión firmada, todas las actualizaciones futuras se instalan directamente encima sin desinstalar ni perder datos.
+          files: dist-apk/caminos-rurales.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
