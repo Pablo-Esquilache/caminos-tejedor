@@ -113,6 +113,29 @@ export const AdminInterventionPlannerModal: React.FC<AdminInterventionPlannerMod
   const selectedClaim = openClaims.find((c) => c.id === linkedClaimId) || null;
   const selectedClaimRef = useRef<ClaimOption | null>(selectedClaim);
   selectedClaimRef.current = selectedClaim;
+  const clickedPointsRef = useRef(clickedPoints);
+  clickedPointsRef.current = clickedPoints;
+  const plannedGeojsonRef = useRef(plannedGeojson);
+  plannedGeojsonRef.current = plannedGeojson;
+
+  const focusClaimOnMap = (map: maplibregl.Map, claim: ClaimOption | null, duration = 500) => {
+    if (!claim || !Number.isFinite(claim.lat) || !Number.isFinite(claim.lon)) return;
+    const segCoords =
+      claim.segment_geojson?.type === 'LineString'
+        ? claim.segment_geojson.coordinates
+        : null;
+    if (segCoords && segCoords.length >= 2) {
+      const bounds = new maplibregl.LngLatBounds(segCoords[0], segCoords[0]);
+      segCoords.forEach((c) => bounds.extend(c));
+      map.fitBounds(bounds, { padding: 60, maxZoom: 15, duration });
+    } else {
+      map.flyTo({
+        center: [claim.lon, claim.lat],
+        zoom: Math.max(map.getZoom(), 14),
+        duration,
+      });
+    }
+  };
 
   useEffect(() => {
     supabase
@@ -296,6 +319,16 @@ export const AdminInterventionPlannerModal: React.FC<AdminInterventionPlannerMod
           'circle-stroke-color': '#ffffff',
         },
       });
+
+      // Si ya había un reclamo seleccionado al cargar/cambiar de estilo y el admin
+      // todavía no empezó a trazar, centrar automáticamente en el reclamo
+      if (
+        selectedClaimRef.current &&
+        clickedPointsRef.current.length === 0 &&
+        !plannedGeojsonRef.current
+      ) {
+        focusClaimOnMap(map, selectedClaimRef.current, 0);
+      }
     });
 
     map.on('click', (e) => {
@@ -383,23 +416,7 @@ export const AdminInterventionPlannerModal: React.FC<AdminInterventionPlannerMod
       claimSrc.setData(buildLinkedClaimFc(selectedClaim) as any);
     }
 
-    if (selectedClaim && Number.isFinite(selectedClaim.lat) && Number.isFinite(selectedClaim.lon)) {
-      const segCoords =
-        selectedClaim.segment_geojson?.type === 'LineString'
-          ? selectedClaim.segment_geojson.coordinates
-          : null;
-      if (segCoords && segCoords.length >= 2) {
-        const bounds = new maplibregl.LngLatBounds(segCoords[0], segCoords[0]);
-        segCoords.forEach((c) => bounds.extend(c));
-        map.fitBounds(bounds, { padding: 60, maxZoom: 15, duration: 500 });
-      } else {
-        map.flyTo({
-          center: [selectedClaim.lon, selectedClaim.lat],
-          zoom: Math.max(map.getZoom(), 14),
-          duration: 500,
-        });
-      }
-    }
+    focusClaimOnMap(map, selectedClaim, 500);
   }, [linkedClaimId, openClaims]);
 
   const estimatePolylineMeters = (coords: Array<[number, number]>) => {

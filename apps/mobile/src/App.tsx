@@ -116,6 +116,8 @@ export const App: React.FC = () => {
   const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
   const [outboxItems, setOutboxItems] = useState<PendingTripOutboxItem[]>([]);
   const [syncingOutbox, setSyncingOutbox] = useState(false);
+  const syncingOutboxRef = useRef(false);
+  const [claimsSyncVersion, setClaimsSyncVersion] = useState(0);
   const [syncBannerMsg, setSyncBannerMsg] = useState<string | null>(null);
 
   // Explicación previa de permisos GPS y cartel de bienvenida en el primer inicio post-instalación
@@ -397,38 +399,89 @@ export const App: React.FC = () => {
   };
 
   const syncPendingOutbox = async () => {
-    if (!navigator.onLine || syncingOutbox) return;
+    if (!navigator.onLine || syncingOutboxRef.current) return;
     const items = await listOutboxTrips();
-    if (items.length === 0 && (await listOutboxClaims()).length === 0) return;
+    const initialClaims = await listOutboxClaims();
+    if (items.length === 0 && initialClaims.length === 0) return;
 
+    syncingOutboxRef.current = true;
     setSyncingOutbox(true);
-    let sentCount = 0;
-    for (const item of items) {
-      const ok = await sendOutboxItemToSupabase(item);
-      if (ok) sentCount++;
-    }
-    await refreshOutbox();
-    if (session?.user?.id) {
-      const claimItems = await listOutboxClaims();
-      for (const cItem of claimItems) {
-        const ok = await syncSingleClaimOutboxItem(session.user.id, cItem);
-        if (ok) sentCount++;
-      }
-    }
-    await refreshOutbox();
-    setSyncingOutbox(false);
+    let tripsSentCount = 0;
+    let claimsPublishedCount = 0;
+    let claimsPrivateCount = 0;
+    const claimAlertReasons: string[] = [];
 
-    if (sentCount > 0) {
-      setSyncBannerMsg(
-        `Se sincronizaron ${sentCount} recorrido(s) guardado(s) en el dispositivo.`
-      );
+    try {
+      for (const item of items) {
+        const ok = await sendOutboxItemToSupabase(item);
+        if (ok) tripsSentCount++;
+      }
+      await refreshOutbox();
+
+      if (session?.user?.id) {
+        const claimItems = await listOutboxClaims();
+        for (const cItem of claimItems) {
+          let wasPublished = false;
+          let fallbackReason: string | null = null;
+          const ok = await syncSingleClaimOutboxItem(
+            session.user.id,
+            cItem,
+            (published, reason) => {
+              wasPublished = published;
+              fallbackReason = reason;
+            }
+          );
+          if (ok) {
+            if (wasPublished) {
+              claimsPublishedCount++;
+            } else {
+              claimsPrivateCount++;
+            }
+            if (fallbackReason) {
+              claimAlertReasons.push(fallbackReason);
+            }
+          }
+        }
+      }
+      await refreshOutbox();
+    } finally {
+      syncingOutboxRef.current = false;
+      setSyncingOutbox(false);
+    }
+
+    const totalClaimsSent = claimsPublishedCount + claimsPrivateCount;
+    if (totalClaimsSent > 0) {
+      setClaimsSyncVersion((v) => v + 1);
+    }
+
+    if (tripsSentCount > 0 || totalClaimsSent > 0) {
+      const parts: string[] = [];
+      if (tripsSentCount > 0) {
+        parts.push(`${tripsSentCount} recorrido(s)`);
+      }
+      if (claimsPublishedCount > 0) {
+        parts.push(`${claimsPublishedCount} reclamo(s) publicado(s) como alerta en el mapa`);
+      }
+      if (claimsPrivateCount > 0) {
+        parts.push(`${claimsPrivateCount} reclamo(s) enviado(s) en modo privado`);
+      }
+      const summary = `Se sincronizaron: ${parts.join(', ')}.`;
+      const finalMsg =
+        claimAlertReasons.length > 0
+          ? `${summary} ${claimAlertReasons[0]}`
+          : summary;
+      setSyncBannerMsg(finalMsg);
       refreshOutbox();
       loadMyTrips(0, true);
       loadNotifications();
-      window.setTimeout(() => setSyncBannerMsg(null), 5000);
-    } else if (items.length > 0) {
-      const freshItems = await listOutboxTrips();
-      const firstErr = freshItems.find((i) => i.last_error)?.last_error || 'Error al conectar con el servidor';
+      window.setTimeout(() => setSyncBannerMsg(null), claimAlertReasons.length > 0 ? 8000 : 5500);
+    } else if (items.length > 0 || initialClaims.length > 0) {
+      const freshTrips = await listOutboxTrips();
+      const freshClaims = await listOutboxClaims();
+      const firstErr =
+        freshTrips.find((i) => i.last_error)?.last_error ||
+        freshClaims.find((i) => i.last_error)?.last_error ||
+        'Error al conectar con el servidor';
       setSyncBannerMsg(`No se pudo sincronizar: ${firstErr}`);
       window.setTimeout(() => setSyncBannerMsg(null), 8000);
     }
@@ -1911,6 +1964,7 @@ export const App: React.FC = () => {
               }}
               initialClaimIdToOpen={claimIdToOpen}
               onClearInitialClaimId={() => setClaimIdToOpen(null)}
+              syncVersion={claimsSyncVersion}
             />
           </div>
         )}

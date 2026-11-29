@@ -64,13 +64,22 @@ interface ClaimsSectionProps {
   onNotifyToast: (msg: string) => void;
   initialClaimIdToOpen?: string | null;
   onClearInitialClaimId?: () => void;
+  syncVersion?: number;
 }
+
+// Bloqueo compartido a nivel de módulo para evitar sincronizar el mismo reclamo
+// en paralelo entre el envío inmediato de ClaimsSection y el sincronizador de App.tsx
+const inFlightClaimIds = new Set<string>();
 
 export async function syncSingleClaimOutboxItem(
   userId: string,
   item: PendingClaimOutboxItem,
   onAlertResult?: (published: boolean, reason: string | null) => void
 ): Promise<boolean> {
+  if (inFlightClaimIds.has(item.id)) {
+    return false;
+  }
+  inFlightClaimIds.add(item.id);
   try {
     let storagePath = item.uploaded_storage_path;
     let thumbPath = item.uploaded_thumb_path;
@@ -135,6 +144,8 @@ export async function syncSingleClaimOutboxItem(
       last_error: err?.message || 'Error de conexión al sincronizar reclamo',
     });
     return false;
+  } finally {
+    inFlightClaimIds.delete(item.id);
   }
 }
 
@@ -148,6 +159,7 @@ export const ClaimsSection: React.FC<ClaimsSectionProps> = ({
   onNotifyToast,
   initialClaimIdToOpen,
   onClearInitialClaimId,
+  syncVersion = 0,
 }) => {
   const [subView, setSubView] = useState<'list' | 'new' | 'detail'>('list');
 
@@ -205,6 +217,12 @@ export const ClaimsSection: React.FC<ClaimsSectionProps> = ({
     loadCategories();
     loadClaimsList(0, true);
   }, [userId]);
+
+  useEffect(() => {
+    if (syncVersion > 0) {
+      loadClaimsList(0, true);
+    }
+  }, [syncVersion]);
 
   useEffect(() => {
     if (initialClaimIdToOpen) {
