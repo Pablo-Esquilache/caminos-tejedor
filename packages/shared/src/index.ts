@@ -135,6 +135,7 @@ export interface ClaimDetail {
   priority: ClaimPriority;
   lat: number;
   lon: number;
+  segment_geojson?: { type: 'LineString'; coordinates: Array<[number, number]> } | null;
   created_at: string;
   updated_at: string;
   user_name?: string | null;

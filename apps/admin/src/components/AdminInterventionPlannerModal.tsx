@@ -23,6 +23,39 @@ interface ClaimOption {
   id: string;
   title: string;
   status: string;
+  category_name?: string;
+  lat: number;
+  lon: number;
+  segment_geojson?: { type: 'LineString'; coordinates: Array<[number, number]> } | null;
+}
+
+function buildLinkedClaimFc(claim: ClaimOption | null): GeoJSON.FeatureCollection {
+  if (!claim || !Number.isFinite(claim.lat) || !Number.isFinite(claim.lon)) {
+    return { type: 'FeatureCollection', features: [] };
+  }
+  const features: GeoJSON.Feature[] = [];
+  if (
+    claim.segment_geojson?.type === 'LineString' &&
+    claim.segment_geojson.coordinates.length >= 2
+  ) {
+    features.push({
+      type: 'Feature',
+      properties: { kind: 'segment' },
+      geometry: claim.segment_geojson,
+    });
+  }
+  features.push({
+    type: 'Feature',
+    properties: {
+      kind: 'point',
+      label: `Reclamo: ${claim.title}`,
+    },
+    geometry: {
+      type: 'Point',
+      coordinates: [claim.lon, claim.lat],
+    },
+  });
+  return { type: 'FeatureCollection', features };
 }
 
 interface AdminInterventionPlannerModalProps {
@@ -77,16 +110,27 @@ export const AdminInterventionPlannerModal: React.FC<AdminInterventionPlannerMod
   execModeRef.current = executionMode;
   const roadIdRef = useRef(selectedRoadId);
   roadIdRef.current = selectedRoadId;
+  const selectedClaim = openClaims.find((c) => c.id === linkedClaimId) || null;
+  const selectedClaimRef = useRef<ClaimOption | null>(selectedClaim);
+  selectedClaimRef.current = selectedClaim;
 
   useEffect(() => {
     supabase
-      .from('claims')
-      .select('id, title, status')
-      .in('status', ['received', 'evaluating', 'in_progress'])
-      .order('created_at', { ascending: false })
-      .limit(50)
+      .rpc('get_admin_map_claims', {
+        p_min_lon: -63.2,
+        p_min_lat: -36.0,
+        p_max_lon: -61.7,
+        p_max_lat: -34.8,
+        p_status: 'all',
+        p_category_id: null,
+      })
       .then(({ data }) => {
-        if (Array.isArray(data)) setOpenClaims(data as ClaimOption[]);
+        if (Array.isArray(data)) {
+          const open = (data as ClaimOption[]).filter((c) =>
+            ['received', 'evaluating', 'in_progress'].includes(c.status)
+          );
+          setOpenClaims(open.slice(0, 80));
+        }
       });
   }, []);
 
@@ -144,6 +188,65 @@ export const AdminInterventionPlannerModal: React.FC<AdminInterventionPlannerMod
         type: 'line',
         source: 'ref-roads',
         paint: { 'line-color': '#38bdf8', 'line-width': 3.5, 'line-opacity': 0.85 },
+      });
+
+      map.addSource('linked-claim-src', {
+        type: 'geojson',
+        data: buildLinkedClaimFc(selectedClaimRef.current) as any,
+      });
+      map.addLayer({
+        id: 'linked-claim-segment',
+        type: 'line',
+        source: 'linked-claim-src',
+        filter: ['==', '$type', 'LineString'],
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': '#e11d48',
+          'line-width': 5,
+          'line-dasharray': [2, 1.5],
+          'line-opacity': 0.92,
+        },
+      });
+      map.addLayer({
+        id: 'linked-claim-point-halo',
+        type: 'circle',
+        source: 'linked-claim-src',
+        filter: ['==', '$type', 'Point'],
+        paint: {
+          'circle-radius': 15,
+          'circle-color': '#e11d48',
+          'circle-opacity': 0.24,
+        },
+      });
+      map.addLayer({
+        id: 'linked-claim-point',
+        type: 'circle',
+        source: 'linked-claim-src',
+        filter: ['==', '$type', 'Point'],
+        paint: {
+          'circle-radius': 8,
+          'circle-color': '#e11d48',
+          'circle-stroke-width': 2.5,
+          'circle-stroke-color': '#ffffff',
+        },
+      });
+      map.addLayer({
+        id: 'linked-claim-label',
+        type: 'symbol',
+        source: 'linked-claim-src',
+        filter: ['==', '$type', 'Point'],
+        layout: {
+          'text-field': ['get', 'label'],
+          'text-size': 12,
+          'text-offset': [0, 1.5],
+          'text-anchor': 'top',
+          'text-max-width': 18,
+        },
+        paint: {
+          'text-color': '#9f1239',
+          'text-halo-color': '#ffffff',
+          'text-halo-width': 2,
+        },
       });
 
       map.addSource('planned-geom', {
@@ -269,6 +372,35 @@ export const AdminInterventionPlannerModal: React.FC<AdminInterventionPlannerMod
       } as any);
     }
   }, [plannedGeojson, clickedPoints]);
+
+  // Sincronizar y centrar el reclamo vinculado en el mapa de programación
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !map.isStyleLoaded()) return;
+
+    const claimSrc = map.getSource('linked-claim-src') as maplibregl.GeoJSONSource | undefined;
+    if (claimSrc) {
+      claimSrc.setData(buildLinkedClaimFc(selectedClaim) as any);
+    }
+
+    if (selectedClaim && Number.isFinite(selectedClaim.lat) && Number.isFinite(selectedClaim.lon)) {
+      const segCoords =
+        selectedClaim.segment_geojson?.type === 'LineString'
+          ? selectedClaim.segment_geojson.coordinates
+          : null;
+      if (segCoords && segCoords.length >= 2) {
+        const bounds = new maplibregl.LngLatBounds(segCoords[0], segCoords[0]);
+        segCoords.forEach((c) => bounds.extend(c));
+        map.fitBounds(bounds, { padding: 60, maxZoom: 15, duration: 500 });
+      } else {
+        map.flyTo({
+          center: [selectedClaim.lon, selectedClaim.lat],
+          zoom: Math.max(map.getZoom(), 14),
+          duration: 500,
+        });
+      }
+    }
+  }, [linkedClaimId, openClaims]);
 
   const estimatePolylineMeters = (coords: Array<[number, number]>) => {
     let total = 0;
@@ -662,6 +794,41 @@ export const AdminInterventionPlannerModal: React.FC<AdminInterventionPlannerMod
             </div>
           </div>
 
+          {/* Selector de reclamo vinculado ARRIBA del mapa para ubicarlo antes de marcar */}
+          <div
+            style={{
+              marginBottom: 14,
+              background: '#fff1f2',
+              border: '1px solid #fecdd3',
+              borderRadius: 10,
+              padding: 12,
+            }}
+          >
+            <label style={{ display: 'block', fontSize: 13, fontWeight: 700, color: '#9f1239', marginBottom: 6 }}>
+              Vincular a un reclamo abierto (opcional — se muestra marcado en el mapa)
+            </label>
+            <select
+              value={linkedClaimId}
+              onChange={(e) => setLinkedClaimId(e.target.value)}
+              style={{ width: '100%', padding: 8, borderRadius: 8, border: '1px solid #fda4af', background: '#ffffff' }}
+            >
+              <option value="">-- Ningún reclamo vinculado --</option>
+              {openClaims.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.category_name ? `[${c.category_name}] ` : ''}
+                  {c.title}
+                  {c.segment_geojson ? ' (Tramo)' : ''}
+                </option>
+              ))}
+            </select>
+            {selectedClaim && (
+              <div style={{ fontSize: 12, color: '#881337', marginTop: 6 }}>
+                Ubicación del reclamo centrada en el mapa en rojo
+                {selectedClaim.segment_geojson ? ' (tramo punteado + punto de inicio).' : ' (pin de referencia).'}
+              </div>
+            )}
+          </div>
+
           {/* Definición Geométrica en Mapa (3 modos Fase 10) */}
           <div style={{ marginBottom: 16 }}>
             <div
@@ -713,7 +880,7 @@ export const AdminInterventionPlannerModal: React.FC<AdminInterventionPlannerMod
               )}
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 8 }}>
+            <div style={{ marginBottom: 8 }}>
               <select
                 value={selectedRoadId}
                 onChange={(e) => loadFullConsolidatedRoad(e.target.value)}
@@ -723,19 +890,6 @@ export const AdminInterventionPlannerModal: React.FC<AdminInterventionPlannerMod
                 {roads.map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.normalized_name} ({formatDistance(Number(r.total_length_m))})
-                  </option>
-                ))}
-              </select>
-
-              <select
-                value={linkedClaimId}
-                onChange={(e) => setLinkedClaimId(e.target.value)}
-                style={{ width: '100%', padding: 8, borderRadius: 8, border: '1px solid #cbd5e1' }}
-              >
-                <option value="">-- Vincular reclamo abierto para resolver (opcional) --</option>
-                {openClaims.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    Reclamo: {c.title}
                   </option>
                 ))}
               </select>

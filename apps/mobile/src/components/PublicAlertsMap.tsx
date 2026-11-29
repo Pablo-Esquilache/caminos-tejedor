@@ -14,6 +14,7 @@ export interface PublicAlertItem {
   category_color: string;
   lat: number;
   lon: number;
+  segment_geojson?: { type: 'LineString'; coordinates: Array<[number, number]> } | null;
   alert_published_at: string | null;
   created_at: string;
   is_mine: boolean;
@@ -47,33 +48,70 @@ export const PublicAlertsMap: React.FC = () => {
 
   const renderAlertsOnMap = (map: maplibregl.Map, items: PublicAlertItem[]) => {
     const mapById = new Map<string, PublicAlertItem>();
-    const features = items.map((item) => {
+    const features: GeoJSON.Feature[] = [];
+    const segmentFeatures: GeoJSON.Feature[] = [];
+
+    for (const item of items) {
       mapById.set(item.id, item);
-      return {
-        type: 'Feature' as const,
+      const color = safeHexColor(item.category_color);
+      features.push({
+        type: 'Feature',
         properties: {
           id: item.id,
-          category_color: safeHexColor(item.category_color),
+          category_color: color,
         },
         geometry: {
-          type: 'Point' as const,
+          type: 'Point',
           coordinates: [item.lon, item.lat],
         },
-      };
-    });
+      });
+      if (item.segment_geojson?.type === 'LineString' && item.segment_geojson.coordinates.length >= 2) {
+        segmentFeatures.push({
+          type: 'Feature',
+          properties: {
+            id: item.id,
+            category_color: color,
+          },
+          geometry: item.segment_geojson,
+        });
+      }
+    }
     alertsByIdRef.current = mapById;
 
     const fc: GeoJSON.FeatureCollection = {
       type: 'FeatureCollection',
       features,
     };
+    const segFc: GeoJSON.FeatureCollection = {
+      type: 'FeatureCollection',
+      features: segmentFeatures,
+    };
 
     try {
       const existing = map.getSource('public-alerts-src') as maplibregl.GeoJSONSource | undefined;
-      if (existing) {
+      const existingSeg = map.getSource('public-alerts-segments-src') as maplibregl.GeoJSONSource | undefined;
+      if (existing && existingSeg) {
         existing.setData(fc as any);
+        existingSeg.setData(segFc as any);
         return;
       }
+
+      map.addSource('public-alerts-segments-src', {
+        type: 'geojson',
+        data: segFc as any,
+      });
+
+      map.addLayer({
+        id: 'public-alerts-segments-line',
+        type: 'line',
+        source: 'public-alerts-segments-src',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': ['get', 'category_color'],
+          'line-width': 5,
+          'line-opacity': 0.9,
+        },
+      });
 
       map.addSource('public-alerts-src', {
         type: 'geojson',
@@ -103,7 +141,7 @@ export const PublicAlertsMap: React.FC = () => {
         },
       });
 
-      map.on('click', 'public-alerts-dots', (e) => {
+      const handleFeatureClick = (e: maplibregl.MapLayerMouseEvent) => {
         const feat = e.features?.[0];
         const id = feat?.properties?.id ? String(feat.properties.id) : null;
         if (!id) return;
@@ -111,14 +149,19 @@ export const PublicAlertsMap: React.FC = () => {
         if (found) {
           setSelectedAlert(found);
         }
-      });
+      };
 
-      map.on('mouseenter', 'public-alerts-dots', () => {
-        map.getCanvas().style.cursor = 'pointer';
-      });
-      map.on('mouseleave', 'public-alerts-dots', () => {
-        map.getCanvas().style.cursor = '';
-      });
+      map.on('click', 'public-alerts-dots', handleFeatureClick);
+      map.on('click', 'public-alerts-segments-line', handleFeatureClick);
+
+      for (const layerId of ['public-alerts-dots', 'public-alerts-segments-line']) {
+        map.on('mouseenter', layerId, () => {
+          map.getCanvas().style.cursor = 'pointer';
+        });
+        map.on('mouseleave', layerId, () => {
+          map.getCanvas().style.cursor = '';
+        });
+      }
     } catch {
       // Ignorar si el mapa se desmontó mientras se actualizaba
     }

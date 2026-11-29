@@ -68,6 +68,7 @@ interface MapClaimPointFeature {
   category_icon: string | null;
   lat: number;
   lon: number;
+  segment_geojson?: { type: 'LineString'; coordinates: Array<[number, number]> } | null;
   created_at: string;
 }
 
@@ -233,7 +234,7 @@ export const AdminMap: React.FC<AdminMapProps> = ({
     }
 
     // 2. Reclamos Georreferenciados con Clustering
-    const claimLayerIds = ['admin-claims-clusters', 'admin-claims-cluster-count', 'admin-claims-unclustered', 'admin-claims-label'];
+    const claimLayerIds = ['admin-claims-segments', 'admin-claims-clusters', 'admin-claims-cluster-count', 'admin-claims-unclustered', 'admin-claims-label'];
     if (!wantClaims) {
       setVisibleClaimsCount(0);
       setLayerGroupVisibility(map, claimLayerIds, false);
@@ -777,6 +778,63 @@ export const AdminMap: React.FC<AdminMapProps> = ({
       })),
     };
 
+    const segFc: GeoJSON.FeatureCollection = {
+      type: 'FeatureCollection',
+      features: claims
+        .filter(
+          (c) =>
+            c.segment_geojson?.type === 'LineString' &&
+            c.segment_geojson.coordinates.length >= 2
+        )
+        .map((c) => ({
+          type: 'Feature',
+          properties: {
+            id: c.id,
+            title: c.title,
+            status: c.status,
+            priority: c.priority,
+            category_name: c.category_name,
+          },
+          geometry: c.segment_geojson as GeoJSON.LineString,
+        })),
+    };
+
+    const existingSeg = map.getSource('admin-claims-segments') as
+      | maplibregl.GeoJSONSource
+      | undefined;
+    if (existingSeg) {
+      existingSeg.setData(segFc);
+    } else {
+      map.addSource('admin-claims-segments', {
+        type: 'geojson',
+        data: segFc,
+      });
+
+      map.addLayer({
+        id: 'admin-claims-segments',
+        type: 'line',
+        source: 'admin-claims-segments',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': [
+            'match',
+            ['get', 'status'],
+            'solved',
+            '#16a34a',
+            'in_progress',
+            '#ea580c',
+            'evaluating',
+            '#d97706',
+            'dismissed',
+            '#6b7280',
+            '#dc2626',
+          ],
+          'line-width': 4.5,
+          'line-opacity': 0.9,
+        },
+      });
+    }
+
     const existing = map.getSource('admin-claims') as
       | maplibregl.GeoJSONSource
       | undefined;
@@ -896,8 +954,8 @@ export const AdminMap: React.FC<AdminMapProps> = ({
         }
       });
 
-      // Al hacer clic en un reclamo individual, mostrar popup y botón para abrir detalle
-      map.on('click', 'admin-claims-unclustered', (e) => {
+      // Al hacer clic en un reclamo individual (punto o tramo), mostrar popup y botón para abrir detalle
+      const handleClaimFeatureClick = (e: maplibregl.MapLayerMouseEvent) => {
         const feat = e.features?.[0];
         if (!feat || !feat.properties) return;
         const { id, title, status, priority, category_name } = feat.properties;
@@ -927,6 +985,15 @@ export const AdminMap: React.FC<AdminMapProps> = ({
           .setLngLat(e.lngLat)
           .setDOMContent(popupNode)
           .addTo(map);
+      };
+
+      map.on('click', 'admin-claims-unclustered', handleClaimFeatureClick);
+      map.on('click', 'admin-claims-segments', handleClaimFeatureClick);
+      map.on('mouseenter', 'admin-claims-segments', () => {
+        map.getCanvas().style.cursor = 'pointer';
+      });
+      map.on('mouseleave', 'admin-claims-segments', () => {
+        map.getCanvas().style.cursor = '';
       });
     }
   };

@@ -56,6 +56,7 @@ export interface PendingClaimOutboxItem {
   last_error: string | null;
   created_at: string;
   is_public_alert?: boolean;
+  segment_points?: Array<{ lat: number; lon: number }> | null;
 }
 
 export interface PendingInterventionOutboxItem {

@@ -10,6 +10,7 @@ import {
   MapPin,
   PlusCircle,
   RefreshCw,
+  Route as RouteIcon,
   Sparkles,
   Trash2,
 } from 'lucide-react';
@@ -38,9 +39,23 @@ import {
   saveClaimToOutbox,
   type PendingClaimOutboxItem,
 } from '../lib/localDb';
-import { ClaimLocationMap } from './ClaimLocationMap';
+import { ClaimLocationMap, type ClaimSegmentPoint } from './ClaimLocationMap';
 
 const PAGE_SIZE = 20;
+const MAX_CLAIM_SEGMENT_METERS = 10000;
+
+function estimateSegmentMeters(pts: ClaimSegmentPoint[]): number {
+  let total = 0;
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1];
+    const b = pts[i];
+    const dLat = (b.lat - a.lat) * 111320;
+    const avgLatRad = (((a.lat + b.lat) / 2) * Math.PI) / 180;
+    const dLon = (b.lon - a.lon) * 111320 * Math.cos(avgLatRad);
+    total += Math.sqrt(dLat * dLat + dLon * dLon);
+  }
+  return Math.round(total);
+}
 
 interface ClaimsSectionProps {
   userId: string;
@@ -96,6 +111,10 @@ export async function syncSingleClaimOutboxItem(
       p_thumb_path: thumbPath,
       p_created_at: item.created_at,
       p_is_public_alert: item.is_public_alert === true,
+      p_segment_points:
+        item.segment_points && item.segment_points.length >= 2
+          ? item.segment_points
+          : null,
     });
 
     if (rpcError) throw rpcError;
@@ -141,6 +160,8 @@ export const ClaimsSection: React.FC<ClaimsSectionProps> = ({
   const [description, setDescription] = useState('');
   const [lat, setLat] = useState<number>(CARLOS_TEJEDOR_CENTER.latitude);
   const [lon, setLon] = useState<number>(CARLOS_TEJEDOR_CENTER.longitude);
+  const [segmentMode, setSegmentMode] = useState(false);
+  const [segmentPoints, setSegmentPoints] = useState<ClaimSegmentPoint[]>([]);
   const [locLoading, setLocLoading] = useState(false);
   const [compressedPhoto, setCompressedPhoto] = useState<CompressedPhotoResult | null>(null);
   const [compressing, setCompressing] = useState(false);
@@ -374,9 +395,26 @@ export const ClaimsSection: React.FC<ClaimsSectionProps> = ({
       return;
     }
 
+    if (segmentMode && segmentPoints.length < 2) {
+      setFormError(
+        'Para marcar un tramo, tocá al menos 2 puntos en el mapa (inicio y fin), o desactivá "Marcar tramo" para enviar un solo punto.'
+      );
+      return;
+    }
+
+    if (segmentMode && estimateSegmentMeters(segmentPoints) > MAX_CLAIM_SEGMENT_METERS) {
+      setFormError(
+        'El tramo marcado supera el máximo de 10 km. Achicá el tramo o dividilo en dos reclamos.'
+      );
+      return;
+    }
+
     const cat = categories.find((c) => c.id === selectedCategoryId);
     const cleanTitle =
       title.trim() || `${cat?.name || 'Reclamo'} en camino rural`;
+
+    const effectiveLat = segmentMode ? segmentPoints[0].lat : lat;
+    const effectiveLon = segmentMode ? segmentPoints[0].lon : lon;
 
     setSubmitting(true);
     const claimUuid = crypto.randomUUID();
@@ -388,8 +426,8 @@ export const ClaimsSection: React.FC<ClaimsSectionProps> = ({
       description: description.trim(),
       category_id: selectedCategoryId,
       category_name: cat?.name || 'Reclamo vial',
-      lat,
-      lon,
+      lat: effectiveLat,
+      lon: effectiveLon,
       photo_blob: compressedPhoto ? compressedPhoto.photoBlob : null,
       thumb_blob: compressedPhoto ? compressedPhoto.thumbBlob : null,
       thumb_data_url: compressedPhoto ? compressedPhoto.thumbDataUrl : null,
@@ -400,6 +438,7 @@ export const ClaimsSection: React.FC<ClaimsSectionProps> = ({
       last_error: null,
       created_at: nowIso,
       is_public_alert: isPublicAlert,
+      segment_points: segmentMode ? segmentPoints : null,
     };
 
     // 1. Guardar primero en IndexedDB para no perder el reclamo ni la foto si se corta la señal
@@ -442,6 +481,8 @@ export const ClaimsSection: React.FC<ClaimsSectionProps> = ({
     setDescription('');
     setCompressedPhoto(null);
     setIsPublicAlert(false);
+    setSegmentMode(false);
+    setSegmentPoints([]);
     setSubmitting(false);
     setSubView('list');
     await loadClaimsList(0, true);
@@ -589,6 +630,14 @@ export const ClaimsSection: React.FC<ClaimsSectionProps> = ({
                 lat={claimDetail.lat}
                 lon={claimDetail.lon}
                 editable={false}
+                segmentPoints={
+                  claimDetail.segment_geojson?.type === 'LineString'
+                    ? claimDetail.segment_geojson.coordinates.map(([cLon, cLat]) => ({
+                        lat: cLat,
+                        lon: cLon,
+                      }))
+                    : []
+                }
                 height="220px"
               />
             </div>
@@ -690,7 +739,13 @@ export const ClaimsSection: React.FC<ClaimsSectionProps> = ({
         <div className="location-picker-block">
           <div className="section-header">
             <span className="field-label">
-              Ubicación GPS ({lat.toFixed(4)}, {lon.toFixed(4)})
+              {segmentMode
+                ? `Tramo (${segmentPoints.length} pt${segmentPoints.length === 1 ? '' : 's'}${
+                    segmentPoints.length >= 2
+                      ? ` · ${(estimateSegmentMeters(segmentPoints) / 1000).toFixed(2)} km`
+                      : ''
+                  })`
+                : `Ubicación GPS (${lat.toFixed(4)}, ${lon.toFixed(4)})`}
             </span>
             <div className="inline-btns">
               <button
@@ -700,6 +755,29 @@ export const ClaimsSection: React.FC<ClaimsSectionProps> = ({
                 disabled={locLoading}
               >
                 <MapPin size={14} /> {locLoading ? 'Buscando...' : 'Mi GPS'}
+              </button>
+              <button
+                type="button"
+                className="btn-small"
+                style={
+                  segmentMode
+                    ? {
+                        background: '#245B45',
+                        color: '#ffffff',
+                        borderColor: '#245B45',
+                      }
+                    : undefined
+                }
+                onClick={() => {
+                  setFormError(null);
+                  setSegmentMode((prev) => {
+                    const next = !prev;
+                    if (!next) setSegmentPoints([]);
+                    return next;
+                  });
+                }}
+              >
+                <RouteIcon size={14} /> {segmentMode ? 'Tramo activo' : 'Marcar tramo'}
               </button>
               {SHOW_SIMULATORS && (
                 <button
@@ -713,7 +791,9 @@ export const ClaimsSection: React.FC<ClaimsSectionProps> = ({
             </div>
           </div>
           <small className="muted-text">
-            Podés tocar el mapa o arrastrar el marcador rojo hasta el punto exacto del camino.
+            {segmentMode
+              ? 'Tocá el mapa para marcar inicio, curvas (si hay) y fin del tramo (mín. 2 puntos, máx. 10 km).'
+              : 'Podés tocar el mapa o arrastrar el marcador rojo hasta el punto exacto del camino.'}
           </small>
           {compressing ? (
             <div
@@ -736,6 +816,15 @@ export const ClaimsSection: React.FC<ClaimsSectionProps> = ({
               lat={lat}
               lon={lon}
               editable
+              segmentMode={segmentMode}
+              segmentPoints={segmentPoints}
+              onChangeSegment={(pts) => {
+                setSegmentPoints(pts);
+                if (pts.length > 0) {
+                  setLat(pts[0].lat);
+                  setLon(pts[0].lon);
+                }
+              }}
               onChangeLocation={(newLat, newLon) => {
                 setLat(newLat);
                 setLon(newLon);
