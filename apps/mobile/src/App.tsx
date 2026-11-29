@@ -400,18 +400,23 @@ export const App: React.FC = () => {
 
   const syncPendingOutbox = async () => {
     if (!navigator.onLine || syncingOutboxRef.current) return;
-    const items = await listOutboxTrips();
-    const initialClaims = await listOutboxClaims();
-    if (items.length === 0 && initialClaims.length === 0) return;
 
+    // Adquirir el bloqueo sincrónicamente antes de cualquier await
     syncingOutboxRef.current = true;
     setSyncingOutbox(true);
+    let items: PendingTripOutboxItem[] = [];
+    let initialClaimsCount = 0;
     let tripsSentCount = 0;
     let claimsPublishedCount = 0;
     let claimsPrivateCount = 0;
     const claimAlertReasons: string[] = [];
 
     try {
+      items = await listOutboxTrips();
+      const initialClaims = await listOutboxClaims();
+      initialClaimsCount = initialClaims.length;
+      if (items.length === 0 && initialClaimsCount === 0) return;
+
       for (const item of items) {
         const ok = await sendOutboxItemToSupabase(item);
         if (ok) tripsSentCount++;
@@ -475,7 +480,7 @@ export const App: React.FC = () => {
       loadMyTrips(0, true);
       loadNotifications();
       window.setTimeout(() => setSyncBannerMsg(null), claimAlertReasons.length > 0 ? 8000 : 5500);
-    } else if (items.length > 0 || initialClaims.length > 0) {
+    } else if (items.length > 0 || initialClaimsCount > 0) {
       const freshTrips = await listOutboxTrips();
       const freshClaims = await listOutboxClaims();
       const firstErr =
