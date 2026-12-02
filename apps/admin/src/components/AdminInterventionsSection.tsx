@@ -79,7 +79,7 @@ export const AdminInterventionsSection: React.FC<AdminInterventionsSectionProps>
   const [detailPhotoUrls, setDetailPhotoUrls] = useState<Record<string, string>>({});
   const [reviewNote, setReviewNote] = useState('');
   const [reviewBusy, setReviewBusy] = useState(false);
-  const [detailMapStyle, setDetailMapStyle] = useState<'streets' | 'hybrid'>('streets');
+  const [detailMapStyle, setDetailMapStyle] = useState<'streets' | 'hybrid'>('hybrid');
 
   const detailMapContainerRef = useRef<HTMLDivElement | null>(null);
   const detailMapRef = useRef<maplibregl.Map | null>(null);

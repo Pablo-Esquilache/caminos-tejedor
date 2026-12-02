@@ -564,6 +564,25 @@ export const AdminInterventionPlannerModal: React.FC<AdminInterventionPlannerMod
       return;
     }
 
+    if (plannedGeojson) {
+      if (executionMode === 'punctual' && plannedGeojson.type !== 'Point') {
+        setErrorMsg(
+          'El trazo marcado es una línea pero la modalidad es Puntual. Cambiá la modalidad a Lineal o volvé a marcar un punto.'
+        );
+        return;
+      }
+      if (
+        executionMode === 'linear' &&
+        plannedGeojson.type !== 'LineString' &&
+        plannedGeojson.type !== 'MultiLineString'
+      ) {
+        setErrorMsg(
+          'La ubicación marcada es un punto pero la modalidad es Lineal. Cambiá la modalidad a Puntual o trazá un tramo en el mapa.'
+        );
+        return;
+      }
+    }
+
     if (linkedClaimId && !plannedGeojson) {
       const proceed = window.confirm(
         'Vinculaste un reclamo pero no marcaste ningún punto ni tramo en el mapa. El operario no verá ningún trazo planificado en su celular. ¿Querés programar igual sin geometría?'
@@ -929,8 +948,8 @@ export const AdminInterventionPlannerModal: React.FC<AdminInterventionPlannerMod
                             onClick={() => handleApplyClaimGeometry(claimConversion.suggestedMode)}
                           >
                             {claimConversion.suggestedMode === 'linear'
-                              ? 'Cambiar a modalidad Lineal y cargar tramo'
-                              : 'Cambiar a modalidad Puntual y cargar punto'}
+                              ? 'Cambiar a modalidad Lineal y cargar tramo (reinicia tipos de trabajo)'
+                              : 'Cambiar a modalidad Puntual y cargar punto (reinicia tipos de trabajo)'}
                           </button>
                         </div>
                       )}

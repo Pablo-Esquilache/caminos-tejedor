@@ -253,7 +253,9 @@ export const AdminMap: React.FC<AdminMapProps> = ({
             p_category_id: null,
           });
           if (Array.isArray(claimData)) {
-            const claims = claimData as MapClaimPointFeature[];
+            const claims = (claimData as MapClaimPointFeature[]).filter((c) =>
+              ['received', 'evaluating', 'in_progress'].includes(c.status)
+            );
             cache.claims = claims;
             if (layersStateRef.current.showClaimsLayer) {
               setVisibleClaimsCount(claims.length);
