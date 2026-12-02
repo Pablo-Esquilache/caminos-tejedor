@@ -24,7 +24,8 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
-import { getBaseMapStyle, supabase } from '../lib/supabase';
+import { supabase } from '../lib/supabase';
+import { getMapStyle } from '../lib/mapStyle';
 import { formatDateTime, formatDistance, formatDuration } from '../lib/format';
 import { AdminInterventionPlannerModal } from './AdminInterventionPlannerModal';
 
@@ -78,6 +79,7 @@ export const AdminInterventionsSection: React.FC<AdminInterventionsSectionProps>
   const [detailPhotoUrls, setDetailPhotoUrls] = useState<Record<string, string>>({});
   const [reviewNote, setReviewNote] = useState('');
   const [reviewBusy, setReviewBusy] = useState(false);
+  const [detailMapStyle, setDetailMapStyle] = useState<'streets' | 'hybrid'>('streets');
 
   const detailMapContainerRef = useRef<HTMLDivElement | null>(null);
   const detailMapRef = useRef<maplibregl.Map | null>(null);
@@ -211,7 +213,7 @@ export const AdminInterventionsSection: React.FC<AdminInterventionsSectionProps>
 
     const map = new maplibregl.Map({
       container: detailMapContainerRef.current,
-      style: getBaseMapStyle() as any,
+      style: getMapStyle(detailMapStyle) as any,
       center: [CARLOS_TEJEDOR_CENTER.longitude, CARLOS_TEJEDOR_CENTER.latitude],
       zoom: 12,
       attributionControl: false,
@@ -300,7 +302,7 @@ export const AdminInterventionsSection: React.FC<AdminInterventionsSectionProps>
       map.remove();
       detailMapRef.current = null;
     };
-  }, [detailId, detailData]);
+  }, [detailId, detailData, detailMapStyle]);
 
   // Aprobar / Rechazar / Reabrir con RETORNO AUTOMÁTICO a la lista
   const handleReview = async (newStatus: 'approved' | 'rejected' | 'planned') => {
@@ -592,6 +594,31 @@ export const AdminInterventionsSection: React.FC<AdminInterventionsSectionProps>
                   </div>
                 </div>
 
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'flex-end',
+                    gap: 6,
+                    marginBottom: 8,
+                  }}
+                >
+                  <button
+                    type="button"
+                    className={detailMapStyle === 'streets' ? 'btn-approve' : 'btn-outline'}
+                    style={{ fontSize: 12, padding: '4px 10px' }}
+                    onClick={() => setDetailMapStyle('streets')}
+                  >
+                    Mapa Vial
+                  </button>
+                  <button
+                    type="button"
+                    className={detailMapStyle === 'hybrid' ? 'btn-approve' : 'btn-outline'}
+                    style={{ fontSize: 12, padding: '4px 10px' }}
+                    onClick={() => setDetailMapStyle('hybrid')}
+                  >
+                    Satélite + Caminos
+                  </button>
+                </div>
                 <div
                   ref={detailMapContainerRef}
                   style={{

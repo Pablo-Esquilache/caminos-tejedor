@@ -12,6 +12,7 @@ import { X, MapPin, Route as RouteIcon, Edit3, CheckCircle2 } from 'lucide-react
 import { supabase } from '../lib/supabase';
 import { getMapStyle } from '../lib/mapStyle';
 import { formatDistance } from '../lib/format';
+import { claimToPlannedGeometry, estimatePolylineMeters } from '../lib/claimGeometry';
 
 interface RoadOption {
   id: string;
@@ -117,6 +118,7 @@ export const AdminInterventionPlannerModal: React.FC<AdminInterventionPlannerMod
   clickedPointsRef.current = clickedPoints;
   const plannedGeojsonRef = useRef(plannedGeojson);
   plannedGeojsonRef.current = plannedGeojson;
+  const pendingClaimPreloadRef = useRef<ClaimOption | null>(null);
 
   const focusClaimOnMap = (map: maplibregl.Map, claim: ClaimOption | null, duration = 500) => {
     if (!claim || !Number.isFinite(claim.lat) || !Number.isFinite(claim.lon)) return;
@@ -159,6 +161,20 @@ export const AdminInterventionPlannerModal: React.FC<AdminInterventionPlannerMod
 
   // Cuando cambia el modo de ejecución (Lineal <-> Puntual), ajustar modo de traza
   useEffect(() => {
+    const pendingClaim = pendingClaimPreloadRef.current;
+    if (pendingClaim) {
+      pendingClaimPreloadRef.current = null;
+      const converted = claimToPlannedGeometry(pendingClaim, executionMode);
+      if (converted.ok) {
+        setSelectedRoadId('');
+        setDefinitionMode(converted.definitionMode);
+        setPlannedGeojson(converted.plannedGeojson);
+        setClickedPoints(converted.clickedPoints);
+        setPlannedLengthM(converted.plannedLengthM);
+        return;
+      }
+    }
+
     if (executionMode === 'punctual') {
       setDefinitionMode('punctual_point');
       setClickedPoints([]);
@@ -419,16 +435,37 @@ export const AdminInterventionPlannerModal: React.FC<AdminInterventionPlannerMod
     focusClaimOnMap(map, selectedClaim, 500);
   }, [linkedClaimId, openClaims]);
 
-  const estimatePolylineMeters = (coords: Array<[number, number]>) => {
-    let total = 0;
-    for (let i = 1; i < coords.length; i++) {
-      const [lon1, lat1] = coords[i - 1];
-      const [lon2, lat2] = coords[i];
-      const dLat = (lat2 - lat1) * 111000;
-      const dLon = (lon2 - lon1) * 111000 * Math.cos((-35.39 * Math.PI) / 180);
-      total += Math.sqrt(dLat * dLat + dLon * dLon);
+  const handleApplyClaimGeometry = (targetMode?: WorkExecutionMode) => {
+    if (!selectedClaim) return;
+
+    const hasExistingGeometry = plannedGeojson !== null || clickedPoints.length > 0;
+    if (hasExistingGeometry) {
+      const ok = window.confirm(
+        'Ya marcaste una ubicación o tramo en el mapa. ¿Querés reemplazarlo con el del reclamo seleccionado?'
+      );
+      if (!ok) return;
     }
-    return Math.round(total);
+
+    const modeToUse = targetMode ?? executionMode;
+    const res = claimToPlannedGeometry(selectedClaim, modeToUse);
+    if (!res.ok) {
+      setErrorMsg(res.reason);
+      return;
+    }
+
+    setErrorMsg(null);
+    if (targetMode && targetMode !== executionMode) {
+      pendingClaimPreloadRef.current = selectedClaim;
+      setSelectedWorkTypeIds([]);
+      setExecutionMode(targetMode);
+      return;
+    }
+
+    setSelectedRoadId('');
+    setDefinitionMode(res.definitionMode);
+    setPlannedGeojson(res.plannedGeojson);
+    setClickedPoints(res.clickedPoints);
+    setPlannedLengthM(res.plannedLengthM);
   };
 
   const computeRoadSubstring = async (
@@ -525,6 +562,13 @@ export const AdminInterventionPlannerModal: React.FC<AdminInterventionPlannerMod
     if (selectedWorkTypeIds.length === 0) {
       setErrorMsg('Seleccioná al menos un Tipo de Trabajo.');
       return;
+    }
+
+    if (linkedClaimId && !plannedGeojson) {
+      const proceed = window.confirm(
+        'Vinculaste un reclamo pero no marcaste ningún punto ni tramo en el mapa. El operario no verá ningún trazo planificado en su celular. ¿Querés programar igual sin geometría?'
+      );
+      if (!proceed) return;
     }
 
     setSaving(true);
@@ -838,12 +882,63 @@ export const AdminInterventionPlannerModal: React.FC<AdminInterventionPlannerMod
                 </option>
               ))}
             </select>
-            {selectedClaim && (
-              <div style={{ fontSize: 12, color: '#881337', marginTop: 6 }}>
-                Ubicación del reclamo centrada en el mapa en rojo
-                {selectedClaim.segment_geojson ? ' (tramo punteado + punto de inicio).' : ' (pin de referencia).'}
-              </div>
-            )}
+            {selectedClaim && (() => {
+              const claimConversion = claimToPlannedGeometry(selectedClaim, executionMode);
+              return (
+                <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ fontSize: 12, color: '#881337' }}>
+                    Ubicación del reclamo centrada en el mapa en rojo
+                    {selectedClaim.segment_geojson
+                      ? ' (tramo punteado + punto de inicio).'
+                      : ' (pin de referencia).'}
+                  </div>
+                  {claimConversion.ok ? (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="btn-approve"
+                        style={{ fontSize: 12, padding: '6px 12px' }}
+                        onClick={() => handleApplyClaimGeometry()}
+                      >
+                        {claimConversion.definitionMode === 'freehand_draw'
+                          ? `Usar tramo del reclamo como tarea (${formatDistance(claimConversion.plannedLengthM)})`
+                          : 'Usar ubicación del reclamo como tarea'}
+                      </button>
+                    </div>
+                  ) : (
+                    <div
+                      style={{
+                        background: '#fffbeb',
+                        border: '1px solid #fde68a',
+                        color: '#92400e',
+                        borderRadius: 8,
+                        padding: '8px 10px',
+                        fontSize: 12,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                      }}
+                    >
+                      <span>{claimConversion.reason}</span>
+                      {claimConversion.suggestedMode && (
+                        <div>
+                          <button
+                            type="button"
+                            className="btn-outline"
+                            style={{ fontSize: 12, padding: '5px 10px', background: '#ffffff' }}
+                            onClick={() => handleApplyClaimGeometry(claimConversion.suggestedMode)}
+                          >
+                            {claimConversion.suggestedMode === 'linear'
+                              ? 'Cambiar a modalidad Lineal y cargar tramo'
+                              : 'Cambiar a modalidad Puntual y cargar punto'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           {/* Definición Geométrica en Mapa (3 modos Fase 10) */}

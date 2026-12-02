@@ -590,6 +590,11 @@ export const AdminClaimsSection: React.FC<AdminClaimsSectionProps> = ({
 
                   <AdminMap
                     mode="single"
+                    singleRouteCoords={
+                      selectedDetail.segment_geojson?.type === 'LineString'
+                        ? selectedDetail.segment_geojson.coordinates
+                        : []
+                    }
                     singlePointCoords={[selectedDetail.lon, selectedDetail.lat]}
                     height="210px"
                   />
