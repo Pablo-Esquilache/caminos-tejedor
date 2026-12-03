@@ -17,7 +17,6 @@ const MAX_LOOKBACK_DAYS = 60;
 const RATE_LIMIT_PER_MIN = 200;
 const CIRCUIT_BREAKER_MS = 10 * 60 * 1000; // 10 min
 const ADMIN_CACHE_TTL_MS = 60 * 1000; // 60 s
-const CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 h
 
 // Estado efímero en memoria por instancia warm de la función
 let cachedOAuthToken = null;
@@ -25,8 +24,6 @@ let cachedOAuthExpiresAt = 0;
 let circuitOpenUntil = 0;
 let cachedDatesPayload = null;
 let cachedDatesExpiresAt = 0;
-let lastCleanupAt = 0;
-let cleanupInFlight = false;
 const userRateMap = new Map();
 const adminAuthCache = new Map();
 
@@ -237,7 +234,9 @@ async function getCopernicusToken() {
   });
   if (!res.ok) {
     const err = new Error(`Copernicus OAuth ${res.status}`);
-    if (res.status === 429 || res.status === 402) err.quotaFallback = true;
+    if (res.status === 400 || res.status === 401 || res.status === 429 || res.status === 402) {
+      err.quotaFallback = true;
+    }
     throw err;
   }
   const data = await res.json();
@@ -275,89 +274,6 @@ async function writeStorageCache(supabaseUrl, serviceKey, objectPath, buffer, co
     });
   } catch {
     // Error de escritura de caché no debe romper la entrega del tile
-  }
-}
-
-async function listStoragePrefix(supabaseUrl, serviceKey, prefix) {
-  const res = await fetch(`${supabaseUrl}/storage/v1/object/list/${CACHE_BUCKET}`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${serviceKey}`,
-      apikey: serviceKey,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ prefix, limit: 1000, offset: 0 }),
-  });
-  if (!res.ok) return [];
-  const rows = await res.json();
-  return Array.isArray(rows) ? rows : [];
-}
-
-async function deleteStoragePrefixes(supabaseUrl, serviceKey, prefixes) {
-  if (!prefixes.length) return;
-  for (let i = 0; i < prefixes.length; i += 100) {
-    const chunk = prefixes.slice(i, i + 100);
-    await fetch(`${supabaseUrl}/storage/v1/object/${CACHE_BUCKET}`, {
-      method: 'DELETE',
-      headers: {
-        Authorization: `Bearer ${serviceKey}`,
-        apikey: serviceKey,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ prefixes: chunk }),
-    });
-  }
-}
-
-async function maybeCleanupOldCache(supabaseUrl, serviceKey, keepDays = 21) {
-  const now = Date.now();
-  if (cleanupInFlight || now - lastCleanupAt < CLEANUP_INTERVAL_MS) return;
-  cleanupInFlight = true;
-  lastCleanupAt = now;
-  try {
-    const cutoffIso = new Date(now - keepDays * 24 * 3600 * 1000).toISOString().slice(0, 10);
-    const toDelete = [];
-
-    for (const layer of ALLOWED_LAYERS) {
-      const dateEntries = await listStoragePrefix(supabaseUrl, serviceKey, layer);
-      for (const dEntry of dateEntries) {
-        const dateName = dEntry?.name;
-        if (!dateName || !/^\d{4}-\d{2}-\d{2}$/.test(dateName) || dateName >= cutoffIso) continue;
-
-        const zEntries = await listStoragePrefix(supabaseUrl, serviceKey, `${layer}/${dateName}`);
-        for (const zEntry of zEntries) {
-          if (!zEntry?.name) continue;
-          const xEntries = await listStoragePrefix(
-            supabaseUrl,
-            serviceKey,
-            `${layer}/${dateName}/${zEntry.name}`
-          );
-          for (const xEntry of xEntries) {
-            if (!xEntry?.name) continue;
-            const yEntries = await listStoragePrefix(
-              supabaseUrl,
-              serviceKey,
-              `${layer}/${dateName}/${zEntry.name}/${xEntry.name}`
-            );
-            for (const yEntry of yEntries) {
-              if (yEntry?.name && yEntry?.id) {
-                toDelete.push(
-                  `${layer}/${dateName}/${zEntry.name}/${xEntry.name}/${yEntry.name}`
-                );
-              }
-            }
-          }
-        }
-      }
-    }
-
-    if (toDelete.length > 0) {
-      await deleteStoragePrefixes(supabaseUrl, serviceKey, toDelete);
-    }
-  } catch {
-    // No bloquear la consulta de fechas por error de limpieza
-  } finally {
-    cleanupInFlight = false;
   }
 }
 
@@ -409,9 +325,6 @@ export async function handler(event) {
   // ACCIÓN 1: ?action=dates (últimas pasadas limpias Sentinel-2 del Catalog API)
   // ---------------------------------------------------------------------------
   if (action === 'dates') {
-    // Limpieza automática diaria de tiles viejos (>21 días) en el bucket de caché
-    void maybeCleanupOldCache(auth.supabaseUrl, auth.serviceKey);
-
     if (cachedDatesPayload && Date.now() < cachedDatesExpiresAt) {
       return jsonResp(200, cachedDatesPayload, { 'X-Sentinel-Cache': 'MEM-HIT' });
     }
