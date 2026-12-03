@@ -26,6 +26,7 @@ let circuitOpenUntil = 0;
 let cachedDatesPayload = null;
 let cachedDatesExpiresAt = 0;
 let lastCleanupAt = 0;
+let cleanupInFlight = false;
 const userRateMap = new Map();
 const adminAuthCache = new Map();
 
@@ -277,22 +278,86 @@ async function writeStorageCache(supabaseUrl, serviceKey, objectPath, buffer, co
   }
 }
 
-async function maybeCleanupOldCache(supabaseUrl, serviceKey) {
-  const now = Date.now();
-  if (now - lastCleanupAt < CLEANUP_INTERVAL_MS) return;
-  lastCleanupAt = now;
-  try {
-    await fetch(`${supabaseUrl}/rest/v1/rpc/cleanup_old_sentinel_cache`, {
-      method: 'POST',
+async function listStoragePrefix(supabaseUrl, serviceKey, prefix) {
+  const res = await fetch(`${supabaseUrl}/storage/v1/object/list/${CACHE_BUCKET}`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${serviceKey}`,
+      apikey: serviceKey,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ prefix, limit: 1000, offset: 0 }),
+  });
+  if (!res.ok) return [];
+  const rows = await res.json();
+  return Array.isArray(rows) ? rows : [];
+}
+
+async function deleteStoragePrefixes(supabaseUrl, serviceKey, prefixes) {
+  if (!prefixes.length) return;
+  for (let i = 0; i < prefixes.length; i += 100) {
+    const chunk = prefixes.slice(i, i + 100);
+    await fetch(`${supabaseUrl}/storage/v1/object/${CACHE_BUCKET}`, {
+      method: 'DELETE',
       headers: {
         Authorization: `Bearer ${serviceKey}`,
         apikey: serviceKey,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ p_keep_days: 21 }),
+      body: JSON.stringify({ prefixes: chunk }),
     });
+  }
+}
+
+async function maybeCleanupOldCache(supabaseUrl, serviceKey, keepDays = 21) {
+  const now = Date.now();
+  if (cleanupInFlight || now - lastCleanupAt < CLEANUP_INTERVAL_MS) return;
+  cleanupInFlight = true;
+  lastCleanupAt = now;
+  try {
+    const cutoffIso = new Date(now - keepDays * 24 * 3600 * 1000).toISOString().slice(0, 10);
+    const toDelete = [];
+
+    for (const layer of ALLOWED_LAYERS) {
+      const dateEntries = await listStoragePrefix(supabaseUrl, serviceKey, layer);
+      for (const dEntry of dateEntries) {
+        const dateName = dEntry?.name;
+        if (!dateName || !/^\d{4}-\d{2}-\d{2}$/.test(dateName) || dateName >= cutoffIso) continue;
+
+        const zEntries = await listStoragePrefix(supabaseUrl, serviceKey, `${layer}/${dateName}`);
+        for (const zEntry of zEntries) {
+          if (!zEntry?.name) continue;
+          const xEntries = await listStoragePrefix(
+            supabaseUrl,
+            serviceKey,
+            `${layer}/${dateName}/${zEntry.name}`
+          );
+          for (const xEntry of xEntries) {
+            if (!xEntry?.name) continue;
+            const yEntries = await listStoragePrefix(
+              supabaseUrl,
+              serviceKey,
+              `${layer}/${dateName}/${zEntry.name}/${xEntry.name}`
+            );
+            for (const yEntry of yEntries) {
+              if (yEntry?.name && yEntry?.id) {
+                toDelete.push(
+                  `${layer}/${dateName}/${zEntry.name}/${xEntry.name}/${yEntry.name}`
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (toDelete.length > 0) {
+      await deleteStoragePrefixes(supabaseUrl, serviceKey, toDelete);
+    }
   } catch {
-    // No bloquear por error de limpieza
+    // No bloquear la consulta de fechas por error de limpieza
+  } finally {
+    cleanupInFlight = false;
   }
 }
 
