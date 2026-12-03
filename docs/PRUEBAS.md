@@ -1,34 +1,24 @@
-# Guía de Pruebas Automatizadas, Rendimiento y Despliegue — Caminos Rurales de Carlos Tejedor
+# Guía de Pruebas Automatizadas, Rendimiento y Despliegue — Caminos Rurales
 
 ## 1. Suites de Pruebas Automatizadas en Base de Datos (`npm run db:test`)
 
-El comando `npm run db:test` ejecuta contra Supabase PostgreSQL (dentro de transacciones seguras con `ROLLBACK` automático para no ensuciar datos reales) las **5 suites de verificación**:
+El comando `npm run db:test` ejecuta contra Supabase PostgreSQL (dentro de transacciones seguras con `ROLLBACK` automático para no ensuciar datos reales) las **11 suites de verificación**:
 
-1. **`supabase/tests/rls_permissions_test.sql` (Fase 1)**:
-   - Verifica aislamiento entre Vecino A y Vecino B (`trips`, `trip_tracks`, `claims`, `notifications`).
-   - Verifica bloqueo de usuarios anónimos (`anon`).
-   - Verifica que un vecino común no pueda auto-aprobar un recorrido ni modificar trazas en `trip_tracks`.
-   - Verifica auto-aprobación automática cuando graba un Administrador (`public.admins`).
-2. **`supabase/tests/consolidation_test.sql` (Fase 4)**:
-   - Caso 1: Primer recorrido aprobado crea camino y segmento inicial en `EPSG:32720`.
-   - Caso 2: Segundo recorrido superpuesto incrementa `approved_trips_count` sin duplicar geometrías.
-   - Caso 3: Idempotencia (`consolidate_trip` ejecutado dos veces sobre el mismo `trip_id` no infla contadores).
-   - Caso 4: Camino paralelo a > 70 metros se conserva como camino independiente.
-   - Caso 5: Recorrido parcialmente compartido y parcialmente nuevo divide/extiende solo el tramo nuevo (`ST_Difference`).
-   - Caso 6: Des-consolidación (`unconsolidate_trip`) revierte contadores al revocar un recorrido.
-   - Caso 7: Verificación de privacidad en `get_consolidated_roads_map` (cero datos personales expuestos).
-3. **`supabase/tests/claims_notifications_test.sql` (Fase 5)**:
-   - Alta idempotente de reclamo georreferenciado con foto y miniatura (`submit_claim_with_photo`).
-   - Cambio de estado, prioridad y respuesta oficial (`update_claim`) con generación de `claim_history`, `audit_log` y notificación In-App al vecino.
-   - Desactivación de categoría (`upsert_claim_category`) preservando intactos los reclamos históricos.
-   - Regla de resumen semanal (`generate_weekly_pending_summary`: si hay 0 recorridos pendientes, no envía correo/ruido).
-4. **`supabase/tests/stats_checks.sql` (Fase 6)**:
-   - Verifica consistencia matemática exacta entre totales de reclamos y los desgloses por estado, prioridad y categoría.
-   - Verifica la asociación espacial PostGIS (`ST_DWithin` en `EPSG:32720`) entre reclamos y caminos consolidados cercanos.
-5. **`supabase/tests/performance_explain_test.sql` (Fase 7)**:
-   - Verifica la presencia de los 4 índices espaciales `GIST` y mide con `EXPLAIN (ANALYZE, FORMAT JSON)` que las consultas espaciales por ventana visible (`Bounding Box`) respondan en pocos milisegundos.
-6. **`supabase/tests/operator_interventions_test.sql` (Fases 9–14)**:
-   - Verifica el módulo de operarios, sesiones de trabajo, cálculo neto de tramos trabajados en `EPSG:32720` (ida/vuelta, esquinas 90° y multijornada) y permisos por rol.
+1. **`supabase/tests/rls_permissions_test.sql` (Fase 1):** aislamiento entre Vecino A / B, bloqueo de `anon`, inmutabilidad de `trip_tracks` y auto-aprobación de Admin.
+2. **`supabase/tests/consolidation_test.sql` (Fase 4):** consolidación PostGIS en `EPSG:32720`, idempotencia, paralelos > 70 m, `ST_Difference`, des-consolidación y privacidad.
+3. **`supabase/tests/claims_notifications_test.sql` (Fase 5):** alta idempotente de reclamo + foto, respuesta oficial + historial + notificación In-App y resumen semanal.
+4. **`supabase/tests/stats_checks.sql` (Fase 6):** consistencia matemática de totales y asociación espacial PostGIS reclamo → camino.
+5. **`supabase/tests/performance_explain_test.sql` (Fase 7):** verificación de índices espaciales `GIST` y `EXPLAIN ANALYZE` en milisegundos.
+6. **`supabase/tests/operator_interventions_test.sql` (Fases 9–14):** módulo operarios, deduplicación multi-pasada (ida/vuelta, 90°, multijornada) y permisos por rol.
+7. **`supabase/tests/audit_v21_fixes_test.sql` (Migración 021):** `p_expected_geom_hash`, cotas MDE `-50..500`, payload > 300, no-admin y `truncated=true`.
+8. **`supabase/tests/security_v22_test.sql` (Migración 022):** cierre de escrituras directas RLS, rutas Storage, asignación, estados, `is_manual_class` y escape HTML.
+9. **`supabase/tests/public_claim_alerts_test.sql` (Migración 023):** 12 escenarios de alertas vecinales (privacidad sin PII, Storage `is_public_alert_photo`, `solved`/`dismissed`, tope 5/largos y baja propia/admin).
+10. **`supabase/tests/security_v24_test.sql` (Migración 024):** bloqueo de `rejected` (`22023`), prefijo por reclamo `${uid}/${claim_id}/`, advisory lock y reintentos idempotentes coherentes.
+11. **`supabase/tests/claim_segments_v25_test.sql` (Migración 025):** reclamo puntual retrocompatible, recta de 2 puntos, curva de 3 puntos, derivación de `location`, bbox solo sobre el tramo + bbox disjunto, validaciones negativas con `SQLERRM LIKE` y revocación a `anon`.
+
+### Suites Frontend (Vitest + TypeScript)
+- **Móvil (`npm --prefix apps/mobile test && npm --prefix apps/mobile run typecheck`):** 14/14 tests en `recordingReducer.test.ts` (reductor GPS y geocerca urbana) + `tsc --noEmit`.
+- **Admin (`npm --prefix apps/admin test && npm --prefix apps/admin run typecheck`):** 11/11 tests (`htmlEscape.test.ts`, `elevationDem.test.ts`, `claimGeometry.test.ts`) + `tsc --noEmit`.
 
 ---
 
@@ -52,34 +42,24 @@ El comando `npm run db:test` ejecuta contra Supabase PostgreSQL (dentro de trans
   3. Volver al pueblo y finalizar: la traza guardada debe contener solo camino rural.
   4. Matar la app en espera (`0 puntos` dentro del pueblo) y reabrir.
   5. Matar la app ya en el campo y reabrir (recuperación normal).
-* **Pruebas visuales en Admin (capa satelital NASA GIBS):**
-  * Comparar contra un reclamo con agua en su fecha, una fecha seca y un día nublado en modo óptico.
+* **Pruebas visuales en Admin (capa satelital Copernicus Sentinel-2 10 m + NASA GIBS):**
+  * Activar *Agua detectada por satélite* (arranca en `Sentinel-2 Agua MNDWI 10m`), alternar a `Sentinel-2 Color Real 10m` para verificar visualmente la misma semana, y probar el respaldo manual a `NASA GIBS`.
+  * Verificar que un segundo pase sobre la misma fecha y zona responda desde caché (`X-Sentinel-Cache: STORAGE-HIT`).
+* **Pruebas de firma definitiva APK, Alertas Vecinales y Tramos:**
+  1. Instalar `caminos-rurales.apk` firmado (desinstalando el `debug` viejo una única vez tras sincronizar lo pendiente).
+  2. Instalar un segundo build release encima sin desinstalar y confirmar que conserva sesión y datos locales.
+  3. Crear reclamo puntual y reclamo con **Marcar tramo** (2 puntos rectos y 3+ puntos en curva), con cámara y galería, online y en modo avión (confirmar resumen real de publicación al recuperar señal).
+  4. Verificar alerta pública en el mapa de vecinos desde otra cuenta y baja propia del aviso.
+  5. En Admin: confirmar tramo visible en *Mapa General*, *Gestionar reclamo* y *Planificador de intervenciones* (botón *Usar tramo/ubicación del reclamo como tarea*, y mapa *Satélite + Caminos* por defecto en *Ver y validar*).
 
 ---
 
-## 2. Cómo Desplegar en Netlify (App Móvil y Panel Admin)
+## 2. Cómo Desplegar en Netlify (Sitio Unificado: PWA + Panel Admin + Proxy Satelital)
 
-El repositorio cuenta con `netlify.toml` y archivos `_redirects` listos para subir a Netlify conectando tu repositorio de GitHub (`https://github.com/Pablo-Esquilache/caminos-tejedor.git`).
+El repositorio cuenta con `netlify.toml` en la raíz que compila en un único despliegue tanto la app móvil PWA (`/`), el Panel Admin (`/admin`) y la Netlify Function `/.netlify/functions/sentinel-tiles`:
 
-### A. Desplegar la App Móvil / Vecinos (`apps/mobile`) — Para probar GPS en el celular
-1. Entrá a [app.netlify.com](https://app.netlify.com/) -> **Add new site** -> **Import an existing project** -> **GitHub**.
-2. Elegí el repositorio `Pablo-Esquilache/caminos-tejedor`.
-3. Netlify detectará automáticamente la configuración de `netlify.toml`:
-   - **Base directory**: `apps/mobile`
-   - **Build command**: `npm install && npm run build`
-   - **Publish directory**: `apps/mobile/dist`
-4. En **Environment variables**, agregá estas 3 variables (con los mismos valores de tu `.env`):
-   - `VITE_SUPABASE_URL` = `https://kxtquopeuxrrxvgrbfsy.supabase.co`
-   - `VITE_SUPABASE_ANON_KEY` = `sb_publishable_OLGoKYZstJTaJXocxjhuRA_6kULS_fg`
-   - `VITE_MAPTILER_API_KEY` = `vXCRGvZe0t2COY8hcviE`
-5. Hacé clic en **Deploy site**.
-
-### B. Desplegar el Panel Municipal de Administración (`apps/admin`)
-1. En Netlify, hacé clic otra vez en **Add new site** -> **Import an existing project** -> elegí el mismo repositorio `Pablo-Esquilache/caminos-tejedor`.
-2. Configurá los directorios para apuntar a `apps/admin`:
-   - **Base directory**: `apps/admin`
-   - **Build command**: `npm install && npm run build`
-   - **Publish directory**: `apps/admin/dist`
-3. Agregá las mismas 3 variables de entorno (`VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_MAPTILER_API_KEY`).
-4. **Paso final para Login con Google en Netlify**:
-   - Cuando Netlify te dé la URL pública de tu app (ej. `https://caminos-tejedor.netlify.app`), entrá a tu proyecto de **Supabase** -> **Authentication** -> **URL Configuration** y agregá esa URL en **Redirect URLs** (y como **Site URL**).
+1. Conectar `Pablo-Esquilache/caminos-tejedor` en [app.netlify.com](https://app.netlify.com/) con `Build command = npm run build` y `Publish directory = dist`.
+2. Cargar en **Site configuration → Environment variables**:
+   - Públicas de frontend: `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_MAPTILER_API_KEY`, `VITE_MAPBOX_TOKEN`.
+   - Exclusivas de servidor (para el proxy Sentinel-2): `COPERNICUS_CLIENT_ID`, `COPERNICUS_CLIENT_SECRET`, `SUPABASE_SERVICE_ROLE_KEY` (y opcionales `SENTINEL_BBOX`, `MNDWI_THRESHOLD_LOW`, `MNDWI_THRESHOLD_HIGH`).
+3. En **Supabase → Authentication → URL Configuration**, registrar la URL de Netlify en **Site URL** y **Redirect URLs** (incluyendo `/auth-callback.html`).

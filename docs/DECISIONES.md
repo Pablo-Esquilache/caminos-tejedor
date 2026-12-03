@@ -145,3 +145,22 @@ En este documento se registran todas las decisiones de arquitectura, diseño y p
   * Polígonos offline de las 5 plantas urbanas (**Carlos Tejedor**, **Tres Algarrobos**, **Timote**, **Colonia Seré** y **Curarú**) basados en el WFS oficial del IGN (`areas_de_asentamientos_y_edificios_020105`), con recorte interior de ~28 m, 0 autointersecciones y ajuste municipal sobre el acceso oeste de Carlos Tejedor.
   * **Alcance:** Exclusivo para el flujo de **Vecinos** (`App.tsx`). **Operarios** (`OperatorWorkspace.tsx`) y **Modo Simulador** quedan exentos.
   * **Comportamiento:** Al iniciar dentro de un pueblo (`points.length === 0`), omite puntos urbanos en silencio mostrando `"● EN ESPERA (saliendo de zona urbana...)"` y arranca solo al salir al camino rural. Durante el trayecto no corta cruces de pueblos intermedios (evita cuerdas cruzando manzanas) y muestra aviso no bloqueante si el último punto es urbano. Al Finalizar (`finishToConfirmation`), tras el drenaje y `cleanTrackLoopsAndJitter`, `trimUrbanTail` recorta la cola urbana final y recalcula la distancia neta rural. En recuperación con `0 puntos` tras reinicio dentro del pueblo, no restaura la sesión y el vecino inicia de nuevo sin pérdida de datos.
+
+
+---
+
+### Fase 19 (25/11 – 02/12/2026): Alertas Vecinales, Tramos en Reclamos, Firma Release APK, Marca "Caminos Rurales" y Copernicus Sentinel-2 (10 m) (`commits f1d055b..e245e49`)
+
+* **Endurecimiento Pre-Piloto y Alertas Comunitarias (Migraciones `022`–`024`):**
+  * Cierre de escrituras directas RLS, bloqueo de intervenciones `rejected` (`SQLSTATE 22023`) con reapertura exclusiva desde Admin, escape HTML (`htmlEscape.ts`) en popups de mapas y selector de fotos dual (cámara + galería) con liberación de mapa durante compresión.
+  * **Mapa Colaborativo de Alertas Vecinales (`PublicAlertsMap.tsx`):** permite publicar opcionalmente un reclamo como alerta comunitaria sin exponer PII (solo `is_mine`), con tope de 5 alertas activas serializado con `pg_advisory_xact_lock`, prefijo de foto por reclamo `${uid}/${p_claim_id}/`, baja propia del vecino y ocultamiento automático al pasar a `solved`/`dismissed`.
+* **Identidad Visible Genérica "Caminos Rurales" (`f2ed3aa`):**
+  * Renombrado de textos visibles en app móvil, PWA, notificación GPS nativa y Panel Admin a **Caminos Rurales** para facilitar su adopción municipal o por asociaciones rurales, conservando intactos `applicationId`, deep links OAuth y claves internas.
+* **Firma Definitiva del APK Release (`9ea8453`, `3fbbe17`, `6d48cdf`):**
+  * Migración de `assembleDebug` efímero a `assembleRelease` con keystore PKCS12 fija en GitHub Actions Secrets, `ANDROID_VERSION_CODE` monótono vía `$GITHUB_ENV` (`run_number + 10`), borrado garantizado del keystore temporal y verificación automática de `apksigner verify` contra la huella SHA-256 fija del certificado definitivo.
+* **Reclamos con Tramo Polilínea y Mejoras UX en Panel Admin (Migración `025`, `4859f6d`, `0b86572`, `8d574a7`):**
+  * Botón **`Marcar tramo`** al lado de `Mi GPS` en reclamos (2 a 200 vértices para rectas y curvas, máx. 10 km, offline-first con bloqueo compartido `inFlightClaimIds` + `syncingOutboxRef`).
+  * En `/admin`: reclamos activos únicamente en *Portada* y *Mapa General* (con puntos + tramos), detalle de reclamo encuadrando el tramo completo, *Ver y validar intervención* abriendo en **Satélite + Caminos** por defecto, y *Planificador* mostrando el reclamo vinculado con precarga en 1 clic (`claimToPlannedGeometry` + 5 tests Vitest) y validaciones de coherencia.
+* **Capa Satelital Copernicus Sentinel-2 (10 m) con Caché en Storage y Respaldo NASA GIBS (Migración `026`, `e245e49`):**
+  * Validada en Fase 0 real sobre Carlos Tejedor (`1,0 PU` por tile 512×512 en ventana de 5 días `leastCC` sin huecos de órbita; `0 requests` en pase con caché).
+  * Proxy seguro en `netlify/functions/sentinel-tiles.mjs` autenticado con JWT + `public.admins`, caché en bucket privado `sentinel-tiles-cache`, circuit breaker server-side y selector en `AdminMap.tsx` predeterminado en **Sentinel-2 Agua MNDWI (10 m)** + **Color Real (10 m)** conservando todas las capas **NASA GIBS** como respaldo seleccionable y automático.
