@@ -1,14 +1,23 @@
 import type maplibregl from 'maplibre-gl';
 
-export type WaterOverlayProduct = 'modis_721' | 'hls_truecolor' | 'opera_s1' | 'opera_hls';
+export type WaterOverlayProduct =
+  | 'sentinel_mndwi'
+  | 'sentinel_truecolor'
+  | 'modis_721'
+  | 'hls_truecolor'
+  | 'opera_s1'
+  | 'opera_hls';
 
 export interface WaterOverlayProductConfig {
   id: WaterOverlayProduct;
-  gibsLayerId: string;
+  provider: 'copernicus' | 'nasa_gibs';
+  gibsLayerId?: string;
   label: string;
   shortLabel: string;
   resolution: string;
-  tileMatrixSet: string;
+  tileMatrixSet?: string;
+  tileSize: 256 | 512;
+  minZoom: number;
   maxZoom: number;
   formatExt: 'png' | 'jpg';
   defaultOpacity: number;
@@ -16,19 +25,65 @@ export interface WaterOverlayProductConfig {
   legendItems: Array<{ color: string; border?: string; label: string }>;
 }
 
+export const SENTINEL_PROXY_PATH = '/.netlify/functions/sentinel-tiles';
 export const WATER_OVERLAY_SOURCE_ID = 'nasa-gibs-water-source';
 export const WATER_OVERLAY_LAYER_ID = 'nasa-gibs-water-layer';
 export const WATER_OVERLAY_ATTRIBUTION =
-  'NASA GIBS / OPERA DSWx (JPL) · MODIS · contiene datos modificados de Copernicus Sentinel';
+  'Copernicus Sentinel-2 (CDSE) · NASA GIBS / OPERA DSWx (JPL) · MODIS';
+
+const SENTINEL_TEJEDOR_BOUNDS: [number, number, number, number] = [-62.95, -35.8, -61.95, -35.05];
+
+export function isSentinelProduct(product: WaterOverlayProduct): boolean {
+  return product === 'sentinel_mndwi' || product === 'sentinel_truecolor';
+}
 
 export const WATER_OVERLAY_PRODUCTS: Record<WaterOverlayProduct, WaterOverlayProductConfig> = {
+  sentinel_mndwi: {
+    id: 'sentinel_mndwi',
+    provider: 'copernicus',
+    label: 'Sentinel-2 Agua MNDWI (10m · Copernicus · sin fondo blanco)',
+    shortLabel: 'Sentinel-2 Agua (10m)',
+    resolution: '10 m/píxel',
+    tileSize: 512,
+    minZoom: 11,
+    maxZoom: 15,
+    formatExt: 'png',
+    defaultOpacity: 0.85,
+    description:
+      'Índice de agua MNDWI (verde + infrarrojo SWIR) de Copernicus Sentinel-2 a 10 m con descarte automático de nubes y ventana de 5 días sin huecos de órbita.',
+    legendItems: [
+      { color: '#0d59f2', label: 'Espejo de agua / laguna clara' },
+      { color: '#26b8fa', label: 'Agua superficial / anegamiento en bajos' },
+    ],
+  },
+  sentinel_truecolor: {
+    id: 'sentinel_truecolor',
+    provider: 'copernicus',
+    label: 'Sentinel-2 Color Real (10m · Copernicus · alta nitidez)',
+    shortLabel: 'Sentinel-2 Color Real (10m)',
+    resolution: '10 m/píxel',
+    tileSize: 512,
+    minZoom: 11,
+    maxZoom: 15,
+    formatExt: 'png',
+    defaultOpacity: 0.9,
+    description:
+      'Imagen satelital reciente Sentinel-2 L2A en color real a 10 m/píxel (ventana de 5 días con menor nubosidad). Permite ver caminos, bajos y lagunas con 3× más nitidez que NASA HLS.',
+    legendItems: [
+      { color: '#1e3a8a', label: 'Agua / lagunas (azul oscuro/negro)' },
+      { color: '#f8fafc', border: '#94a3b8', label: 'Nubes (blanco brillante)' },
+    ],
+  },
   modis_721: {
     id: 'modis_721',
+    provider: 'nasa_gibs',
     gibsLayerId: 'MODIS_Terra_CorrectedReflectance_Bands721',
-    label: 'MODIS Infrarrojo 7-2-1 (Diario · sin franjas ni cortes)',
+    label: 'NASA MODIS Infrarrojo 7-2-1 (Diario · 250m)',
     shortLabel: 'MODIS 7-2-1 (Diario)',
     resolution: '250 m/píxel',
     tileMatrixSet: 'GoogleMapsCompatible_Level9',
+    tileSize: 256,
+    minZoom: 0,
     maxZoom: 9,
     formatExt: 'jpg',
     defaultOpacity: 0.75,
@@ -43,16 +98,19 @@ export const WATER_OVERLAY_PRODUCTS: Record<WaterOverlayProduct, WaterOverlayPro
   },
   hls_truecolor: {
     id: 'hls_truecolor',
+    provider: 'nasa_gibs',
     gibsLayerId: 'HLS_S30_Nadir_BRDF_Adjusted_Reflectance',
-    label: 'Foto Satelital Reciente Color Real (HLS Sentinel-2 · 30m)',
-    shortLabel: 'Color Real S2 (30m)',
+    label: 'NASA Color Real (HLS Sentinel-2 · 30m)',
+    shortLabel: 'Color Real NASA (30m)',
     resolution: '30 m/píxel',
     tileMatrixSet: 'GoogleMapsCompatible_Level12',
+    tileSize: 256,
+    minZoom: 0,
     maxZoom: 12,
     formatExt: 'png',
     defaultOpacity: 0.85,
     description:
-      'Reflectancia corregida en color real (Sentinel-2 armonizado). Permite verificar visualmente nubes y lagunas sin velo blanco.',
+      'Reflectancia corregida en color real (NASA HLS 30 m). Útil como respaldo si Sentinel-2 directo no está disponible.',
     legendItems: [
       { color: '#1e3a8a', label: 'Agua / lagunas (azul oscuro/negro)' },
       { color: '#f8fafc', border: '#94a3b8', label: 'Nubes (blanco brillante)' },
@@ -60,16 +118,19 @@ export const WATER_OVERLAY_PRODUCTS: Record<WaterOverlayProduct, WaterOverlayPro
   },
   opera_s1: {
     id: 'opera_s1',
+    provider: 'nasa_gibs',
     gibsLayerId: 'OPERA_L3_Dynamic_Surface_Water_Extent-Sentinel-1',
-    label: 'Radar Sentinel-1 (OPERA DSWx-S1 · 30m · franjas)',
-    shortLabel: 'Radar Sentinel-1 (30m)',
+    label: 'NASA Radar Sentinel-1 (OPERA DSWx-S1 · 30m)',
+    shortLabel: 'Radar S1 NASA (30m)',
     resolution: '30 m/píxel',
     tileMatrixSet: 'GoogleMapsCompatible_Level12',
+    tileSize: 256,
+    minZoom: 0,
     maxZoom: 12,
     formatExt: 'png',
     defaultOpacity: 0.45,
     description:
-      'Compuesto diario UTC de radar SAR (OPERA DSWx-S1). Nota: NASA GIBS pinta la tierra seca de blanco opaco y puede tener rayado de franja o demoras en zoom alto.',
+      'Compuesto diario UTC de radar SAR (OPERA DSWx-S1). Nota: NASA GIBS pinta la tierra seca de blanco opaco y puede tener rayado de franja.',
     legendItems: [
       { color: '#0000ff', label: 'Agua abierta' },
       { color: '#00ff00', border: '#15803d', label: 'Vegetación inundada' },
@@ -79,16 +140,19 @@ export const WATER_OVERLAY_PRODUCTS: Record<WaterOverlayProduct, WaterOverlayPro
   },
   opera_hls: {
     id: 'opera_hls',
+    provider: 'nasa_gibs',
     gibsLayerId: 'OPERA_L3_Dynamic_Surface_Water_Extent-HLS',
-    label: 'Óptico Landsat + Sentinel-2 (OPERA DSWx-HLS · 30m)',
-    shortLabel: 'Óptico HLS (30m)',
+    label: 'NASA Óptico HLS (OPERA DSWx-HLS · 30m)',
+    shortLabel: 'Óptico HLS NASA (30m)',
     resolution: '30 m/píxel',
     tileMatrixSet: 'GoogleMapsCompatible_Level12',
+    tileSize: 256,
+    minZoom: 0,
     maxZoom: 12,
     formatExt: 'png',
     defaultOpacity: 0.45,
     description:
-      'Clasificación óptica de agua superficial (OPERA DSWx-HLS). Pinta suelo seco en blanco opaco y nubes en gris.',
+      'Clasificación óptica de agua superficial (NASA OPERA DSWx-HLS). Pinta suelo seco en blanco opaco y nubes en gris.',
     legendItems: [
       { color: '#0000ff', label: 'Agua abierta' },
       { color: '#b4d5f4', border: '#0284c7', label: 'Agua superficial parcial' },
@@ -98,10 +162,6 @@ export const WATER_OVERLAY_PRODUCTS: Record<WaterOverlayProduct, WaterOverlayPro
   },
 };
 
-/**
- * Grilla 2x2 de tiles z=10 en EPSG:3857 que cubre la totalidad del Partido de Carlos Tejedor
- * (lon -62.93° a -62.22°, lat -35.17° a -35.74°).
- */
 const TEJEDOR_Z10_TILES: Array<{ z: number; x: number; y: number }> = [
   { z: 10, x: 333, y: 619 },
   { z: 10, x: 334, y: 619 },
@@ -114,27 +174,27 @@ const VECTOR_SOURCE_IDS = new Set([
   'interventions-layer',
   'consolidated-roads',
   'admin-claims',
+  'admin-claims-segments',
   'admin-trips',
   'single-trip',
   'single-trip-pts',
 ]);
 
-/**
- * Devuelve la fecha UTC en formato YYYY-MM-DD restando `daysAgo` días.
- */
 export function getUtcDateString(daysAgo = 0): string {
   const now = new Date();
   const utcMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - daysAgo);
   return new Date(utcMs).toISOString().slice(0, 10);
 }
 
-/**
- * Construye la plantilla de URL WMTS EPSG:3857 de NASA GIBS para una capa y fecha dada.
- */
 export function buildGibsTileUrlTemplate(product: WaterOverlayProduct, dateIso: string): string {
   const cfg = WATER_OVERLAY_PRODUCTS[product];
   const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(dateIso) ? dateIso : getUtcDateString(1);
   return `https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/${cfg.gibsLayerId}/default/${cleanDate}/${cfg.tileMatrixSet}/{z}/{y}/{x}.${cfg.formatExt}`;
+}
+
+export function buildSentinelTileUrlTemplate(product: WaterOverlayProduct, dateIso: string): string {
+  const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(dateIso) ? dateIso : getUtcDateString(1);
+  return `${SENTINEL_PROXY_PATH}?layer=${encodeURIComponent(product)}&date=${encodeURIComponent(cleanDate)}&z={z}&x={x}&y={y}`;
 }
 
 function buildProbeTileUrl(
@@ -146,19 +206,79 @@ function buildProbeTileUrl(
   return `https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/${cfg.gibsLayerId}/default/${dateIso}/${cfg.tileMatrixSet}/${tile.z}/${tile.y}/${tile.x}.${cfg.formatExt}`;
 }
 
+export interface SentinelDatesResult {
+  dates: string[];
+  fallbackTriggered: boolean;
+}
+
 /**
- * Sondea los últimos `lookbackDays` días en UTC (máximo 15) sobre la grilla 2x2 de tiles z=10
- * del Partido de Carlos Tejedor para identificar qué fechas tienen datos observados reales
- * (en GIBS, un tile 256x256 totalmente "No Data / transparente" pesa ~334 bytes, mientras que
- * un tile con pasada observada —incluso en día seco donde "Not Water" es blanco— pesa >1.8 KB).
- *
- * Cachea en sessionStorage (dentro de try/catch) y soporta cancelación vía AbortSignal.
+ * Consulta las fechas recientes disponibles en Copernicus Sentinel-2 vía el proxy seguro.
+ * Si el proxy responde 503 / X-Sentinel-Fallback: nasa-gibs (o no está disponible en dev local),
+ * indica fallbackTriggered = true para conmutar automáticamente a NASA GIBS.
  */
+export async function fetchSentinelAvailableDates(
+  accessToken: string | null,
+  signal?: AbortSignal
+): Promise<SentinelDatesResult> {
+  if (!accessToken) {
+    return { dates: [], fallbackTriggered: true };
+  }
+
+  const todayUtc = getUtcDateString(0);
+  const cacheKey = `caminos_sentinel_dates_v1_${todayUtc}`;
+  try {
+    const cached = sessionStorage.getItem(cacheKey);
+    if (cached) {
+      const parsed = JSON.parse(cached);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return { dates: parsed as string[], fallbackTriggered: false };
+      }
+    }
+  } catch {
+    // Ignorar errores de sessionStorage
+  }
+
+  try {
+    const res = await fetch(`${SENTINEL_PROXY_PATH}?action=dates`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal,
+    });
+    if (res.status === 503 || res.status === 404 || res.headers.get('X-Sentinel-Fallback') === 'nasa-gibs') {
+      return { dates: [], fallbackTriggered: true };
+    }
+    if (!res.ok) {
+      return { dates: [], fallbackTriggered: true };
+    }
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { dates: [], fallbackTriggered: true };
+    }
+    const data = await res.json();
+    const dates = Array.isArray(data?.dates) ? (data.dates as string[]) : [];
+    if (dates.length > 0) {
+      try {
+        sessionStorage.setItem(cacheKey, JSON.stringify(dates));
+      } catch {
+        // Ignorar cuota sessionStorage
+      }
+    }
+    return { dates, fallbackTriggered: false };
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      return { dates: [], fallbackTriggered: false };
+    }
+    return { dates: [], fallbackTriggered: true };
+  }
+}
+
 export async function probeAvailableDatesForTejedor(
   product: WaterOverlayProduct,
   lookbackDays = 15,
   signal?: AbortSignal
 ): Promise<string[]> {
+  if (isSentinelProduct(product)) {
+    return [];
+  }
   const clampedDays = Math.min(15, Math.max(1, lookbackDays));
   const todayUtc = getUtcDateString(0);
   const cacheKey = `caminos_gibs_dates_v1_${product}_${todayUtc}`;
@@ -207,7 +327,6 @@ export async function probeAvailableDatesForTejedor(
             })
           );
           const maxBytes = Math.max(0, ...tileChecks);
-          // > 1800 bytes indica píxeles observados en al menos uno de los 4 cuadrantes del Partido
           return maxBytes > 1800 ? dateIso : null;
         } catch {
           return null;
@@ -230,10 +349,6 @@ export async function probeAvailableDatesForTejedor(
   return datesWithPass;
 }
 
-/**
- * Encuentra el primer layer vectorial municipal en map.getStyle().layers buscando por `source`
- * para insertar la capa raster de agua siempre por debajo de todas las capas vectoriales.
- */
 export function findFirstVectorLayerId(map: maplibregl.Map): string | undefined {
   const layers = map.getStyle()?.layers;
   if (!Array.isArray(layers)) return undefined;
@@ -245,9 +360,6 @@ export function findFirstVectorLayerId(map: maplibregl.Map): string | undefined 
   return undefined;
 }
 
-/**
- * Crea, actualiza o elimina la capa raster de agua satelital en MapLibre GL.
- */
 export function syncWaterOverlayOnMap(
   map: maplibregl.Map,
   options: {
@@ -271,15 +383,19 @@ export function syncWaterOverlayOnMap(
   }
 
   const cfg = WATER_OVERLAY_PRODUCTS[options.product];
-  const tileUrl = buildGibsTileUrlTemplate(options.product, options.dateIso);
+  const isSentinel = isSentinelProduct(options.product);
+  const tileUrl = isSentinel
+    ? buildSentinelTileUrlTemplate(options.product, options.dateIso)
+    : buildGibsTileUrlTemplate(options.product, options.dateIso);
   const beforeId = findFirstVectorLayerId(map);
 
   map.addSource(WATER_OVERLAY_SOURCE_ID, {
     type: 'raster',
     tiles: [tileUrl],
-    tileSize: 256,
-    minzoom: 0,
+    tileSize: cfg.tileSize,
+    minzoom: cfg.minZoom,
     maxzoom: cfg.maxZoom,
+    ...(isSentinel ? { bounds: SENTINEL_TEJEDOR_BOUNDS } : {}),
     attribution: WATER_OVERLAY_ATTRIBUTION,
   });
 
@@ -290,7 +406,7 @@ export function syncWaterOverlayOnMap(
       source: WATER_OVERLAY_SOURCE_ID,
       paint: {
         'raster-opacity': Math.max(0.1, Math.min(1, options.opacity)),
-        'raster-resampling': 'nearest',
+        'raster-resampling': isSentinel ? 'linear' : 'nearest',
       },
     },
     beforeId

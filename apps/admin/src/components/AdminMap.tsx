@@ -21,7 +21,10 @@ import {
   WATER_OVERLAY_LAYER_ID,
   WATER_OVERLAY_PRODUCTS,
   WATER_OVERLAY_SOURCE_ID,
+  SENTINEL_PROXY_PATH,
+  fetchSentinelAvailableDates,
   getUtcDateString,
+  isSentinelProduct,
   probeAvailableDatesForTejedor,
   syncWaterOverlayOnMap,
   type WaterOverlayProduct,
@@ -111,14 +114,31 @@ export const AdminMap: React.FC<AdminMapProps> = ({
   const [selectedLowZone, setSelectedLowZone] = useState<LowZoneMapItem | null>(null);
   const [loadingBbox, setLoadingBbox] = useState(false);
 
-  // Capa de Agua detectada por satélite (NASA GIBS — indicio solo Admin)
+  // Capa de Agua detectada por satélite (Sentinel-2 Copernicus 10m por defecto + NASA GIBS respaldo)
   const [showWaterOverlay, setShowWaterOverlay] = useState(false);
-  const [waterProduct, setWaterProduct] = useState<WaterOverlayProduct>('modis_721');
-  const [waterDateIso, setWaterDateIso] = useState<string>(() => getUtcDateString(1));
+  const [waterProduct, setWaterProduct] = useState<WaterOverlayProduct>('sentinel_mndwi');
+  const [waterDateIso, setWaterDateIso] = useState<string>(() => getUtcDateString(2));
   const [waterAvailableDates, setWaterAvailableDates] = useState<string[]>([]);
   const [probingWaterDates, setProbingWaterDates] = useState(false);
-  const [waterOpacity, setWaterOpacity] = useState<number>(0.75);
+  const [waterOpacity, setWaterOpacity] = useState<number>(0.85);
+  const [sentinelFallbackNotice, setSentinelFallbackNotice] = useState<string | null>(null);
   const [layerPanelCollapsed, setLayerPanelCollapsed] = useState(false);
+  const accessTokenRef = useRef<string | null>(null);
+  const sentinelFallbackTriggeredRef = useRef(false);
+
+  useEffect(() => {
+    let active = true;
+    supabase.auth.getSession().then(({ data }) => {
+      if (active) accessTokenRef.current = data.session?.access_token ?? null;
+    });
+    const { data: sub } = supabase.auth.onAuthStateChange((_ev, sess) => {
+      accessTokenRef.current = sess?.access_token ?? null;
+    });
+    return () => {
+      active = false;
+      sub.subscription.unsubscribe();
+    };
+  }, []);
 
   const isMapReady = (map: maplibregl.Map | null): map is maplibregl.Map =>
     Boolean(map && mapLoadedRef.current && map.getStyle());
@@ -1203,16 +1223,41 @@ export const AdminMap: React.FC<AdminMapProps> = ({
       center: [CARLOS_TEJEDOR_CENTER.longitude, CARLOS_TEJEDOR_CENTER.latitude],
       zoom: CARLOS_TEJEDOR_CENTER.defaultZoom,
       attributionControl: false,
+      transformRequest: (url) => {
+        if (url.includes(SENTINEL_PROXY_PATH) && accessTokenRef.current) {
+          return {
+            url,
+            headers: {
+              Authorization: `Bearer ${accessTokenRef.current}`,
+            },
+          };
+        }
+        return { url };
+      },
     });
 
     map.addControl(new maplibregl.NavigationControl(), 'top-right');
     map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-right');
 
-    // Ignorar errores de tiles externos de NASA GIBS y conservar el log de errores del mapa base
+    // Ignorar errores de tiles externos de NASA GIBS y activar circuit breaker si Sentinel-2 devuelve 503
     map.on('error', (ev: any) => {
-      if (ev?.sourceId !== WATER_OVERLAY_SOURCE_ID) {
-        console.error(ev?.error ?? ev);
+      if (ev?.sourceId === WATER_OVERLAY_SOURCE_ID) {
+        const status = ev?.error?.status;
+        if (
+          isSentinelProduct(layersStateRef.current.waterProduct) &&
+          !sentinelFallbackTriggeredRef.current &&
+          (status === 503 || status === 429 || status === 404)
+        ) {
+          sentinelFallbackTriggeredRef.current = true;
+          setSentinelFallbackNotice(
+            'Sentinel-2 no disponible temporalmente (cuota o servicio): mostrando respaldo NASA GIBS.'
+          );
+          setWaterProduct('modis_721');
+          setWaterOpacity(WATER_OVERLAY_PRODUCTS.modis_721.defaultOpacity);
+        }
+        return;
       }
+      console.error(ev?.error ?? ev);
     });
 
     map.on('load', () => {
@@ -1249,7 +1294,7 @@ export const AdminMap: React.FC<AdminMapProps> = ({
     };
   }, [mapStyle, mode]);
 
-  // Sondear fechas recientes con datos observados sobre los 4 cuadrantes z=10 del Partido al activar el switch
+  // Sondear fechas recientes con datos observados al activar el switch o cambiar producto
   useEffect(() => {
     if (!showWaterOverlay || mode !== 'general') {
       setProbingWaterDates(false);
@@ -1257,19 +1302,54 @@ export const AdminMap: React.FC<AdminMapProps> = ({
     }
     const controller = new AbortController();
     setProbingWaterDates(true);
-    probeAvailableDatesForTejedor(waterProduct, 15, controller.signal)
-      .then((dates) => {
-        if (controller.signal.aborted) return;
-        setWaterAvailableDates(dates);
-        if (dates.length > 0 && !dates.includes(waterDateIso)) {
-          setWaterDateIso(dates[0]);
+
+    if (isSentinelProduct(waterProduct)) {
+      (async () => {
+        try {
+          if (!accessTokenRef.current) {
+            const { data } = await supabase.auth.getSession();
+            accessTokenRef.current = data.session?.access_token ?? null;
+          }
+          const res = await fetchSentinelAvailableDates(
+            accessTokenRef.current,
+            controller.signal
+          );
+          if (controller.signal.aborted) return;
+          if (res.fallbackTriggered) {
+            sentinelFallbackTriggeredRef.current = true;
+            setSentinelFallbackNotice(
+              'Sentinel-2 no disponible temporalmente: mostrando respaldo NASA GIBS.'
+            );
+            setWaterProduct('modis_721');
+            setWaterOpacity(WATER_OVERLAY_PRODUCTS.modis_721.defaultOpacity);
+            return;
+          }
+          setSentinelFallbackNotice(null);
+          setWaterAvailableDates(res.dates);
+          if (res.dates.length > 0 && !res.dates.includes(waterDateIso)) {
+            setWaterDateIso(res.dates[0]);
+          }
+        } finally {
+          if (!controller.signal.aborted) {
+            setProbingWaterDates(false);
+          }
         }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
-          setProbingWaterDates(false);
-        }
-      });
+      })();
+    } else {
+      probeAvailableDatesForTejedor(waterProduct, 15, controller.signal)
+        .then((dates) => {
+          if (controller.signal.aborted) return;
+          setWaterAvailableDates(dates);
+          if (dates.length > 0 && !dates.includes(waterDateIso)) {
+            setWaterDateIso(dates[0]);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setProbingWaterDates(false);
+          }
+        });
+    }
 
     return () => {
       controller.abort();
@@ -1489,7 +1569,7 @@ export const AdminMap: React.FC<AdminMapProps> = ({
             />
             <span>
               <strong>
-                {waterProduct === 'opera_s1' || waterProduct === 'opera_hls'
+                {waterProduct === 'sentinel_mndwi' || waterProduct === 'opera_s1' || waterProduct === 'opera_hls'
                   ? 'Agua detectada por satélite (indicio)'
                   : 'Imagen satelital reciente (contexto de agua)'}
               </strong>
@@ -1514,12 +1594,16 @@ export const AdminMap: React.FC<AdminMapProps> = ({
             >
               <div>
                 <div style={{ fontWeight: 700, marginBottom: 3, color: '#0f172a' }}>
-                  Sensor / Producto NASA GIBS ({WATER_OVERLAY_PRODUCTS[waterProduct].resolution}):
+                  Fuente satelital ({WATER_OVERLAY_PRODUCTS[waterProduct].resolution}):
                 </div>
                 <select
                   value={waterProduct}
                   onChange={(e) => {
                     const nextProd = e.target.value as WaterOverlayProduct;
+                    if (isSentinelProduct(nextProd)) {
+                      sentinelFallbackTriggeredRef.current = false;
+                      setSentinelFallbackNotice(null);
+                    }
                     setWaterProduct(nextProd);
                     setWaterOpacity(WATER_OVERLAY_PRODUCTS[nextProd].defaultOpacity);
                   }}
@@ -1532,12 +1616,40 @@ export const AdminMap: React.FC<AdminMapProps> = ({
                     background: '#ffffff',
                   }}
                 >
-                  {Object.values(WATER_OVERLAY_PRODUCTS).map((cfg) => (
-                    <option key={cfg.id} value={cfg.id}>
-                      {cfg.label}
-                    </option>
-                  ))}
+                  <optgroup label="Copernicus Sentinel-2 (10 m · Predeterminado)">
+                    {Object.values(WATER_OVERLAY_PRODUCTS)
+                      .filter((cfg) => cfg.provider === 'copernicus')
+                      .map((cfg) => (
+                        <option key={cfg.id} value={cfg.id}>
+                          {cfg.label}
+                        </option>
+                      ))}
+                  </optgroup>
+                  <optgroup label="NASA GIBS (Respaldo · 30 m – 250 m)">
+                    {Object.values(WATER_OVERLAY_PRODUCTS)
+                      .filter((cfg) => cfg.provider === 'nasa_gibs')
+                      .map((cfg) => (
+                        <option key={cfg.id} value={cfg.id}>
+                          {cfg.label}
+                        </option>
+                      ))}
+                  </optgroup>
                 </select>
+                {sentinelFallbackNotice && (
+                  <div
+                    style={{
+                      marginTop: 5,
+                      padding: '4px 6px',
+                      borderRadius: 6,
+                      background: '#fffbeb',
+                      border: '1px solid #fde68a',
+                      color: '#92400e',
+                      fontSize: '0.70rem',
+                    }}
+                  >
+                    {sentinelFallbackNotice}
+                  </div>
+                )}
               </div>
 
               <div>
