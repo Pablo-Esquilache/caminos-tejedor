@@ -29,7 +29,7 @@ export const SENTINEL_PROXY_PATH = '/.netlify/functions/sentinel-tiles';
 export const WATER_OVERLAY_SOURCE_ID = 'nasa-gibs-water-source';
 export const WATER_OVERLAY_LAYER_ID = 'nasa-gibs-water-layer';
 export const WATER_OVERLAY_ATTRIBUTION =
-  'Copernicus Sentinel-2 (CDSE) · NASA GIBS / OPERA DSWx (JPL) · MODIS';
+  'Contiene datos modificados de Copernicus Sentinel · NASA GIBS / OPERA DSWx (JPL) · MODIS';
 
 const SENTINEL_TEJEDOR_BOUNDS: [number, number, number, number] = [-62.95, -35.8, -61.95, -35.05];
 
@@ -41,16 +41,16 @@ export const WATER_OVERLAY_PRODUCTS: Record<WaterOverlayProduct, WaterOverlayPro
   sentinel_mndwi: {
     id: 'sentinel_mndwi',
     provider: 'copernicus',
-    label: 'Sentinel-2 Agua MNDWI (10m · Copernicus · sin fondo blanco)',
-    shortLabel: 'Sentinel-2 Agua (10m)',
-    resolution: '10 m/píxel',
+    label: 'Sentinel-2 Agua MNDWI (10–20m · Copernicus · sin fondo blanco)',
+    shortLabel: 'Sentinel-2 Agua (10–20m)',
+    resolution: '10–20 m/píxel',
     tileSize: 512,
     minZoom: 11,
     maxZoom: 15,
     formatExt: 'png',
     defaultOpacity: 0.85,
     description:
-      'Índice de agua MNDWI (verde + infrarrojo SWIR) de Copernicus Sentinel-2 a 10 m con descarte automático de nubes y ventana de 5 días sin huecos de órbita.',
+      'Índice de agua MNDWI (banda verde 10 m + infrarrojo SWIR 20 m) de Copernicus Sentinel-2 con descarte automático de nubes y ventana de 5 días hasta la fecha elegida.',
     legendItems: [
       { color: '#0d59f2', label: 'Espejo de agua / laguna clara' },
       { color: '#26b8fa', label: 'Agua superficial / anegamiento en bajos' },
@@ -65,10 +65,10 @@ export const WATER_OVERLAY_PRODUCTS: Record<WaterOverlayProduct, WaterOverlayPro
     tileSize: 512,
     minZoom: 11,
     maxZoom: 15,
-    formatExt: 'png',
+    formatExt: 'jpg',
     defaultOpacity: 0.9,
     description:
-      'Imagen satelital reciente Sentinel-2 L2A en color real a 10 m/píxel (ventana de 5 días con menor nubosidad). Permite ver caminos, bajos y lagunas con 3× más nitidez que NASA HLS.',
+      'Foto satelital reciente Sentinel-2 L2A en color real a 10 m/píxel (ventana de 5 días hasta la fecha elegida con menor nubosidad). Permite confirmar visualmente caminos, bajos y lagunas.',
     legendItems: [
       { color: '#1e3a8a', label: 'Agua / lagunas (azul oscuro/negro)' },
       { color: '#f8fafc', border: '#94a3b8', label: 'Nubes (blanco brillante)' },

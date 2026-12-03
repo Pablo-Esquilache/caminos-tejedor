@@ -1655,7 +1655,9 @@ export const AdminMap: React.FC<AdminMapProps> = ({
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 3 }}>
                   <span style={{ fontWeight: 700, color: '#0f172a' }}>
-                    Fecha UTC de observación:
+                    {isSentinelProduct(waterProduct)
+                      ? 'Ventana 5 días hasta (UTC):'
+                      : 'Fecha UTC de observación:'}
                   </span>
                   {probingWaterDates && (
                     <span style={{ fontSize: '0.68rem', color: '#0284c7' }}>

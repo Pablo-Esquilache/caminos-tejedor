@@ -10,10 +10,14 @@ const PROCESS_URL = 'https://sh.dataspace.copernicus.eu/api/v1/process';
 const CACHE_BUCKET = 'sentinel-tiles-cache';
 
 const ALLOWED_LAYERS = new Set(['sentinel_mndwi', 'sentinel_truecolor']);
+const DEFAULT_BBOX = [-62.95, -35.8, -61.95, -35.05];
 const MIN_ZOOM = 11;
 const MAX_ZOOM = 15;
+const MAX_LOOKBACK_DAYS = 60;
 const RATE_LIMIT_PER_MIN = 200;
 const CIRCUIT_BREAKER_MS = 10 * 60 * 1000; // 10 min
+const ADMIN_CACHE_TTL_MS = 60 * 1000; // 60 s
+const CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 h
 
 // Estado efímero en memoria por instancia warm de la función
 let cachedOAuthToken = null;
@@ -21,15 +25,47 @@ let cachedOAuthExpiresAt = 0;
 let circuitOpenUntil = 0;
 let cachedDatesPayload = null;
 let cachedDatesExpiresAt = 0;
+let lastCleanupAt = 0;
 const userRateMap = new Map();
+const adminAuthCache = new Map();
 
 function parseBboxEnv() {
-  const raw = process.env.SENTINEL_BBOX || '-62.95,-35.80,-61.95,-35.05';
+  const raw = process.env.SENTINEL_BBOX;
+  if (!raw) return DEFAULT_BBOX;
   const parts = raw.split(',').map((n) => Number(n.trim()));
-  if (parts.length === 4 && parts.every((n) => Number.isFinite(n))) {
+  if (
+    parts.length === 4 &&
+    parts.every((n) => Number.isFinite(n)) &&
+    parts[0] >= -180 &&
+    parts[2] <= 180 &&
+    parts[0] < parts[2] &&
+    parts[1] >= -90 &&
+    parts[3] <= 90 &&
+    parts[1] < parts[3]
+  ) {
     return parts; // [minLon, minLat, maxLon, maxLat]
   }
-  return [-62.95, -35.80, -61.95, -35.05];
+  return DEFAULT_BBOX;
+}
+
+function validateRecentCalendarDate(dateIso) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) {
+    return { ok: false, error: 'Fecha inválida (formato esperado YYYY-MM-DD).' };
+  }
+  const parsed = new Date(`${dateIso}T00:00:00Z`);
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== dateIso) {
+    return { ok: false, error: 'Fecha calendario inexistente.' };
+  }
+  const nowUtc = Date.now();
+  const maxAllowed = nowUtc + 24 * 3600 * 1000; // margen 1 día por huso horario
+  const minAllowed = nowUtc - MAX_LOOKBACK_DAYS * 24 * 3600 * 1000;
+  if (parsed.getTime() > maxAllowed) {
+    return { ok: false, error: 'La fecha solicitada no puede ser futura.' };
+  }
+  if (parsed.getTime() < minAllowed) {
+    return { ok: false, error: `Solo se admiten fechas dentro de los últimos ${MAX_LOOKBACK_DAYS} días.` };
+  }
+  return { ok: true };
 }
 
 function getMndwiThresholds() {
@@ -41,21 +77,28 @@ function getMndwiThresholds() {
   };
 }
 
-function getEvalscript(layer) {
+function getLayerOutputConfig(layer) {
   if (layer === 'sentinel_truecolor') {
-    return `//VERSION=3
+    return {
+      mime: 'image/jpeg',
+      ext: 'jpg',
+      evalscript: `//VERSION=3
 function setup() {
   return {
-    input: ["B04", "B03", "B02", "dataMask"],
-    output: { bands: 4 }
+    input: ["B04", "B03", "B02"],
+    output: { bands: 3 }
   };
 }
 function evaluatePixel(s) {
-  return [s.B04 * 2.6, s.B03 * 2.6, s.B02 * 2.6, s.dataMask];
-}`;
+  return [s.B04 * 2.6, s.B03 * 2.6, s.B02 * 2.6];
+}`,
+    };
   }
   const { low, high } = getMndwiThresholds();
-  return `//VERSION=3
+  return {
+    mime: 'image/png',
+    ext: 'png',
+    evalscript: `//VERSION=3
 function setup() {
   return {
     input: ["B03", "B11", "SCL", "dataMask"],
@@ -69,7 +112,8 @@ function evaluatePixel(s) {
   if (mndwi > ${high}) return [0.05, 0.35, 0.95, 0.85];
   if (mndwi > ${low}) return [0.15, 0.72, 0.98, 0.65];
   return [0, 0, 0, 0];
-}`;
+}`,
+  };
 }
 
 function tileToBbox3857(z, x, y) {
@@ -124,6 +168,12 @@ async function verifyAdminJwt(authHeader) {
     return { ok: false, status: 401, error: 'Token vacío.' };
   }
 
+  const now = Date.now();
+  const cached = adminAuthCache.get(jwt);
+  if (cached && now < cached.expiresAt) {
+    return { ok: true, userId: cached.userId, supabaseUrl, serviceKey };
+  }
+
   const userRes = await fetch(`${supabaseUrl}/auth/v1/user`, {
     headers: {
       Authorization: `Bearer ${jwt}`,
@@ -148,12 +198,15 @@ async function verifyAdminJwt(authHeader) {
     }
   );
   if (!adminRes.ok) {
-    return { ok: false, status: 503, error: 'No se pudo verificar rol de administrador.' };
+    return { ok: false, status: 502, error: 'No se pudo verificar rol de administrador.' };
   }
   const rows = await adminRes.json();
   if (!Array.isArray(rows) || rows.length === 0) {
     return { ok: false, status: 403, error: 'Permiso denegado: solo administradores.' };
   }
+
+  if (adminAuthCache.size > 200) adminAuthCache.clear();
+  adminAuthCache.set(jwt, { userId: user.id, expiresAt: now + ADMIN_CACHE_TTL_MS });
 
   return { ok: true, userId: user.id, supabaseUrl, serviceKey };
 }
@@ -163,7 +216,7 @@ async function getCopernicusToken() {
   const clientSecret = process.env.COPERNICUS_CLIENT_SECRET;
   if (!clientId || !clientSecret) {
     const err = new Error('COPERNICUS_NOT_CONFIGURED');
-    err.fallback = true;
+    err.quotaFallback = true;
     throw err;
   }
 
@@ -183,26 +236,23 @@ async function getCopernicusToken() {
   });
   if (!res.ok) {
     const err = new Error(`Copernicus OAuth ${res.status}`);
-    if (res.status === 429 || res.status >= 500) err.fallback = true;
+    if (res.status === 429 || res.status === 402) err.quotaFallback = true;
     throw err;
   }
   const data = await res.json();
   cachedOAuthToken = data.access_token;
-  cachedOAuthExpiresAt = now + Math.max(60, (Number(data.expires_in || 600) - 60)) * 1000;
+  cachedOAuthExpiresAt = now + Math.max(60, Number(data.expires_in || 600) - 60) * 1000;
   return cachedOAuthToken;
 }
 
 async function readStorageCache(supabaseUrl, serviceKey, objectPath) {
   try {
-    const res = await fetch(
-      `${supabaseUrl}/storage/v1/object/${CACHE_BUCKET}/${objectPath}`,
-      {
-        headers: {
-          Authorization: `Bearer ${serviceKey}`,
-          apikey: serviceKey,
-        },
-      }
-    );
+    const res = await fetch(`${supabaseUrl}/storage/v1/object/${CACHE_BUCKET}/${objectPath}`, {
+      headers: {
+        Authorization: `Bearer ${serviceKey}`,
+        apikey: serviceKey,
+      },
+    });
     if (!res.ok) return null;
     return Buffer.from(await res.arrayBuffer());
   } catch {
@@ -227,6 +277,25 @@ async function writeStorageCache(supabaseUrl, serviceKey, objectPath, buffer, co
   }
 }
 
+async function maybeCleanupOldCache(supabaseUrl, serviceKey) {
+  const now = Date.now();
+  if (now - lastCleanupAt < CLEANUP_INTERVAL_MS) return;
+  lastCleanupAt = now;
+  try {
+    await fetch(`${supabaseUrl}/rest/v1/rpc/cleanup_old_sentinel_cache`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${serviceKey}`,
+        apikey: serviceKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ p_keep_days: 21 }),
+    });
+  } catch {
+    // No bloquear por error de limpieza
+  }
+}
+
 function jsonResp(status, payload, extraHeaders = {}) {
   return {
     statusCode: status,
@@ -239,7 +308,7 @@ function jsonResp(status, payload, extraHeaders = {}) {
   };
 }
 
-function fallbackResp(reason) {
+function quotaFallbackResp(reason) {
   return jsonResp(
     503,
     { error: reason, fallback: 'nasa-gibs' },
@@ -264,7 +333,7 @@ export async function handler(event) {
   }
 
   if (Date.now() < circuitOpenUntil) {
-    return fallbackResp('Cuota Sentinel-2 temporalmente agotada (circuit breaker activo).');
+    return quotaFallbackResp('Cuota Sentinel-2 temporalmente agotada (circuit breaker activo).');
   }
 
   const qs = event.queryStringParameters || {};
@@ -275,6 +344,9 @@ export async function handler(event) {
   // ACCIÓN 1: ?action=dates (últimas pasadas limpias Sentinel-2 del Catalog API)
   // ---------------------------------------------------------------------------
   if (action === 'dates') {
+    // Limpieza automática diaria de tiles viejos (>21 días) en el bucket de caché
+    void maybeCleanupOldCache(auth.supabaseUrl, auth.serviceKey);
+
     if (cachedDatesPayload && Date.now() < cachedDatesExpiresAt) {
       return jsonResp(200, cachedDatesPayload, { 'X-Sentinel-Cache': 'MEM-HIT' });
     }
@@ -297,12 +369,12 @@ export async function handler(event) {
         }),
       });
 
-      if (res.status === 429 || res.status === 402 || res.status >= 500) {
+      if (res.status === 429 || res.status === 402) {
         circuitOpenUntil = Date.now() + CIRCUIT_BREAKER_MS;
-        return fallbackResp(`Copernicus Catalog respondió ${res.status}`);
+        return quotaFallbackResp(`Cuota Copernicus agotada (${res.status}).`);
       }
       if (!res.ok) {
-        return fallbackResp(`Error Catalog API (${res.status})`);
+        return jsonResp(502, { error: `Error temporal de Copernicus Catalog (${res.status}).` });
       }
 
       const data = await res.json();
@@ -331,15 +403,16 @@ export async function handler(event) {
       cachedDatesExpiresAt = Date.now() + 6 * 3600 * 1000;
       return jsonResp(200, payload, { 'X-Sentinel-Cache': 'MISS' });
     } catch (err) {
-      if (err?.fallback) {
+      if (err?.quotaFallback) {
         circuitOpenUntil = Date.now() + CIRCUIT_BREAKER_MS;
+        return quotaFallbackResp('Copernicus no configurado o cuota agotada.');
       }
-      return fallbackResp('No se pudo consultar Copernicus Catalog API.');
+      return jsonResp(502, { error: 'Error temporal conectando con Copernicus Catalog API.' });
     }
   }
 
   // ---------------------------------------------------------------------------
-  // ACCIÓN 2: Tile PNG 512x512 con caché en Supabase Storage
+  // ACCIÓN 2: Tile 512x512 (JPEG para true_color, PNG para water_mndwi) con caché
   // ---------------------------------------------------------------------------
   const layer = String(qs.layer || '');
   const dateIso = String(qs.date || '');
@@ -350,8 +423,9 @@ export async function handler(event) {
   if (!ALLOWED_LAYERS.has(layer)) {
     return jsonResp(400, { error: 'Capa no permitida.' });
   }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateIso)) {
-    return jsonResp(400, { error: 'Fecha inválida (formato YYYY-MM-DD).' });
+  const dateCheck = validateRecentCalendarDate(dateIso);
+  if (!dateCheck.ok) {
+    return jsonResp(400, { error: dateCheck.error });
   }
   if (
     !Number.isInteger(z) ||
@@ -364,7 +438,9 @@ export async function handler(event) {
     x >= Math.pow(2, z) ||
     y >= Math.pow(2, z)
   ) {
-    return jsonResp(400, { error: `Coordenadas de tile fuera de rango permitido (z ${MIN_ZOOM}..${MAX_ZOOM}).` });
+    return jsonResp(400, {
+      error: `Coordenadas de tile fuera de rango permitido (z ${MIN_ZOOM}..${MAX_ZOOM}).`,
+    });
   }
 
   const tileLonLat = tileToBboxLonLat(z, x, y);
@@ -372,25 +448,26 @@ export async function handler(event) {
     return jsonResp(400, { error: 'Tile fuera del área geográfica configurada.' });
   }
 
-  const cachePath = `${layer}/${dateIso}/${z}/${x}/${y}.png`;
-  const cachedPng = await readStorageCache(auth.supabaseUrl, auth.serviceKey, cachePath);
-  if (cachedPng && cachedPng.length > 0) {
+  const layerCfg = getLayerOutputConfig(layer);
+  const cachePath = `${layer}/${dateIso}/${z}/${x}/${y}.${layerCfg.ext}`;
+  const cachedImg = await readStorageCache(auth.supabaseUrl, auth.serviceKey, cachePath);
+  if (cachedImg && cachedImg.length > 0) {
     return {
       statusCode: 200,
       isBase64Encoded: true,
       headers: {
-        'Content-Type': 'image/png',
+        'Content-Type': layerCfg.mime,
         'Cache-Control': 'private, max-age=86400',
         'X-Sentinel-Cache': 'STORAGE-HIT',
       },
-      body: cachedPng.toString('base64'),
+      body: cachedImg.toString('base64'),
     };
   }
 
   try {
     const token = await getCopernicusToken();
     const endDate = new Date(`${dateIso}T23:59:59Z`);
-    const startDate = new Date(endDate.getTime() - 4 * 86400 * 1000); // ventana 5 días leastCC (1.0 PU exacto, sin huecos de órbita)
+    const startDate = new Date(endDate.getTime() - 4 * 86400 * 1000); // ventana 5 días leastCC
     const bbox3857 = tileToBbox3857(z, x, y);
 
     const res = await fetch(PROCESS_URL, {
@@ -398,7 +475,7 @@ export async function handler(event) {
       headers: {
         Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json',
-        Accept: 'image/png',
+        Accept: layerCfg.mime,
       },
       body: JSON.stringify({
         input: {
@@ -422,37 +499,38 @@ export async function handler(event) {
         output: {
           width: 512,
           height: 512,
-          responses: [{ identifier: 'default', format: { type: 'image/png' } }],
+          responses: [{ identifier: 'default', format: { type: layerCfg.mime } }],
         },
-        evalscript: getEvalscript(layer),
+        evalscript: layerCfg.evalscript,
       }),
     });
 
-    if (res.status === 429 || res.status === 402 || res.status >= 500) {
+    if (res.status === 429 || res.status === 402) {
       circuitOpenUntil = Date.now() + CIRCUIT_BREAKER_MS;
-      return fallbackResp(`Copernicus Process API respondió ${res.status}`);
+      return quotaFallbackResp(`Cuota Copernicus agotada (${res.status}).`);
     }
     if (!res.ok) {
-      return fallbackResp(`Error generando tile Sentinel-2 (${res.status})`);
+      return jsonResp(502, { error: `Error temporal generando tile Sentinel-2 (${res.status}).` });
     }
 
-    const pngBuf = Buffer.from(await res.arrayBuffer());
-    await writeStorageCache(auth.supabaseUrl, auth.serviceKey, cachePath, pngBuf, 'image/png');
+    const imgBuf = Buffer.from(await res.arrayBuffer());
+    await writeStorageCache(auth.supabaseUrl, auth.serviceKey, cachePath, imgBuf, layerCfg.mime);
 
     return {
       statusCode: 200,
       isBase64Encoded: true,
       headers: {
-        'Content-Type': 'image/png',
+        'Content-Type': layerCfg.mime,
         'Cache-Control': 'private, max-age=86400',
         'X-Sentinel-Cache': 'STORAGE-MISS',
       },
-      body: pngBuf.toString('base64'),
+      body: imgBuf.toString('base64'),
     };
   } catch (err) {
-    if (err?.fallback) {
+    if (err?.quotaFallback) {
       circuitOpenUntil = Date.now() + CIRCUIT_BREAKER_MS;
+      return quotaFallbackResp('Copernicus no configurado o cuota agotada.');
     }
-    return fallbackResp('Error conectando con Copernicus Process API.');
+    return jsonResp(502, { error: 'Error temporal conectando con Copernicus Process API.' });
   }
 }
