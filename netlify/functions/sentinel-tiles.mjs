@@ -234,7 +234,13 @@ async function getCopernicusToken() {
   });
   if (!res.ok) {
     const err = new Error(`Copernicus OAuth ${res.status}`);
-    if (res.status === 400 || res.status === 401 || res.status === 429 || res.status === 402) {
+    if (res.status === 400 || res.status === 401) {
+      console.error(
+        `[sentinel-tiles] Copernicus OAuth rechazado (HTTP ${res.status}): verificar COPERNICUS_CLIENT_ID / COPERNICUS_CLIENT_SECRET en Netlify.`
+      );
+      err.quotaFallback = true;
+    } else if (res.status === 429 || res.status === 402) {
+      console.warn(`[sentinel-tiles] Cuota Copernicus agotada en OAuth (HTTP ${res.status}).`);
       err.quotaFallback = true;
     }
     throw err;
