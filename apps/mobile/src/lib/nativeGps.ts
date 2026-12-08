@@ -26,6 +26,8 @@ export interface BackgroundGpsPlugin {
     lastFixAt: number | null;
   }>;
   clear(o: { sessionId: string }): Promise<void>;
+  isIgnoringBatteryOptimizations(): Promise<{ ignoring: boolean }>;
+  openBatterySettings(): Promise<void>;
 }
 
 export const BackgroundGps = registerPlugin<BackgroundGpsPlugin>('BackgroundGps');

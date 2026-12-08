@@ -128,6 +128,30 @@ export const App: React.FC = () => {
   const [showFirstRunModal, setShowFirstRunModal] = useState<boolean>(
     () => localStorage.getItem(FIRST_RUN_SETUP_KEY) !== 'true'
   );
+  const [batteryUnrestricted, setBatteryUnrestricted] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    if (!showFirstRunModal || !isNativeGps()) return;
+    let active = true;
+    const checkBattery = () => {
+      BackgroundGps.isIgnoringBatteryOptimizations()
+        .then((res) => {
+          if (active) setBatteryUnrestricted(Boolean(res?.ignoring));
+        })
+        .catch(() => {});
+    };
+    checkBattery();
+    const onFocus = () => checkBattery();
+    window.addEventListener('focus', onFocus);
+    const sub = CapApp.addListener('appStateChange', (s: { isActive: boolean }) => {
+      if (s.isActive) checkBattery();
+    });
+    return () => {
+      active = false;
+      window.removeEventListener('focus', onFocus);
+      sub.then((h: any) => h?.remove?.()).catch(() => {});
+    };
+  }, [showFirstRunModal]);
 
   // Temporizador de seguridad de 1 hora (60 minutos)
   const [showHourlyPrompt, setShowHourlyPrompt] = useState(false);
@@ -1487,7 +1511,43 @@ export const App: React.FC = () => {
                 <strong>2. Notificaciones permitidas:</strong> Permití las notificaciones para ver el aviso fijo de <em>"Caminos Rurales: grabacion activa"</em> en la barra superior y recibir alertas si se pierde la señal satelital.
               </li>
               <li>
-                <strong>3. Uso en segundo plano / Batería:</strong> Si tu celular tiene ahorro de batería estricto, dejá esta aplicación en <em>"Sin restricciones"</em> para que Android no detenga el GPS en recorridos largos.
+                <strong>3. Uso en segundo plano / Batería:</strong> Si tu celular tiene ahorro de batería estricto, dejá esta aplicación en <em>"Sin restricciones / Permitir uso en segundo plano"</em> para que Android no detenga el GPS con la pantalla bloqueada.
+                {isNativeGps() && (
+                  <div style={{ marginTop: 8 }}>
+                    {batteryUnrestricted === true ? (
+                      <span
+                        style={{
+                          display: 'inline-block',
+                          fontSize: '0.78rem',
+                          fontWeight: 700,
+                          color: '#047857',
+                          background: '#ecfdf5',
+                          border: '1px solid #a7f3d0',
+                          borderRadius: 6,
+                          padding: '3px 8px',
+                        }}
+                      >
+                        ✓ Uso en segundo plano activado
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-small"
+                        style={{
+                          background: '#fffbeb',
+                          color: '#92400e',
+                          border: '1px solid #fcd34d',
+                          fontWeight: 700,
+                        }}
+                        onClick={() => {
+                          BackgroundGps.openBatterySettings().catch(() => {});
+                        }}
+                      >
+                        Abrir ajustes de batería de la app
+                      </button>
+                    )}
+                  </div>
+                )}
               </li>
             </ul>
             <div className="modal-actions" style={{ flexDirection: 'column', gap: 10 }}>
