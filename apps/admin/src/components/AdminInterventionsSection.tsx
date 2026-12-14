@@ -120,19 +120,36 @@ export const AdminInterventionsSection: React.FC<AdminInterventionsSectionProps>
     }
   };
 
-  const loadInterventions = async (targetPage = page) => {
-    setLoading(true);
+  const filtersRef = useRef({
+    filterStatus,
+    filterWorkTypeId,
+    filterMachineId,
+    filterOperatorId,
+    page,
+  });
+  filtersRef.current = {
+    filterStatus,
+    filterWorkTypeId,
+    filterMachineId,
+    filterOperatorId,
+    page,
+  };
+
+  const loadInterventions = async (targetPage?: number, silent = false) => {
+    const f = filtersRef.current;
+    const effectivePage = targetPage ?? f.page;
+    if (!silent) setLoading(true);
     const { data, error } = await supabase.rpc('admin_list_interventions', {
-      p_status: filterStatus === 'all' ? null : filterStatus,
-      p_work_type_id: filterWorkTypeId || null,
-      p_machine_id: filterMachineId || null,
-      p_operator_id: filterOperatorId || null,
+      p_status: f.filterStatus === 'all' ? null : f.filterStatus,
+      p_work_type_id: f.filterWorkTypeId || null,
+      p_machine_id: f.filterMachineId || null,
+      p_operator_id: f.filterOperatorId || null,
       p_date_from: null,
       p_date_to: null,
       p_limit: PAGE_SIZE,
-      p_offset: targetPage * PAGE_SIZE,
+      p_offset: effectivePage * PAGE_SIZE,
     });
-    setLoading(false);
+    if (!silent) setLoading(false);
     if (!error && data) {
       setItems((data.items || []) as InterventionSummary[]);
       setTotal(Number(data.total || 0));
@@ -149,13 +166,13 @@ export const AdminInterventionsSection: React.FC<AdminInterventionsSectionProps>
     const channel = supabase
       .channel('realtime_interventions_section')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'interventions' }, () => {
-        loadInterventions();
+        void loadInterventions(undefined, true);
       })
       .subscribe();
 
     const pollTimer = window.setInterval(() => {
-      loadInterventions();
-    }, 15000);
+      void loadInterventions(undefined, true);
+    }, 60000);
 
     return () => {
       supabase.removeChannel(channel);
