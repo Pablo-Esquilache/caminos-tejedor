@@ -25,6 +25,14 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
+import com.google.android.gms.common.ConnectionResult;
+import com.google.android.gms.common.GoogleApiAvailability;
+import com.google.android.gms.location.FusedLocationProviderClient;
+import com.google.android.gms.location.LocationCallback;
+import com.google.android.gms.location.LocationRequest;
+import com.google.android.gms.location.LocationResult;
+import com.google.android.gms.location.LocationServices;
+import com.google.android.gms.location.Priority;
 import java.io.IOException;
 
 public class LocationService extends Service implements LocationListener {
@@ -39,15 +47,20 @@ public class LocationService extends Service implements LocationListener {
     public static final int NOTIFICATION_ID = 99124;
     private static final String WAKE_LOCK_TAG = "caminos:gps_wakelock";
     private static final long MIN_INTERVAL_MS = 1500L;
+    private static final long FASTEST_INTERVAL_MS = 1000L;
     private static final long HEARTBEAT_MS = 30_000L;
     private static final long SIGNAL_LOST_MS = 60_000L;
-    private static final float MAX_ACCURACY_M = 22f;
-    private static final long MAX_FIX_AGE_NS = 10_000_000_000L; // 10 s
+    private static final long WAKE_LOCK_TIMEOUT_MS = 4L * 60L * 60L * 1000L; // 4 horas continuas
+    private static final float MAX_ACCURACY_M = 35f;
+    private static final long MAX_FIX_AGE_NS = 15_000_000_000L; // 15 s
     private static final double MAX_PLAUSIBLE_SPEED_MPS = 45.0; // ~162 km/h
 
     static volatile long lastFixAtMs = 0L;
 
     private LocationManager locationManager;
+    private FusedLocationProviderClient fusedClient;
+    private LocationCallback fusedCallback;
+    private boolean usingFused = false;
     private PowerManager.WakeLock wakeLock;
     private HandlerThread ioThread;
     private Handler ioHandler;
@@ -65,9 +78,21 @@ public class LocationService extends Service implements LocationListener {
         ioThread.start();
         ioHandler = new Handler(ioThread.getLooper());
         locationManager = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+        fusedClient = LocationServices.getFusedLocationProviderClient(this);
+        fusedCallback = new LocationCallback() {
+            @Override
+            public void onLocationResult(@NonNull LocationResult result) {
+                for (Location loc : result.getLocations()) {
+                    if (loc != null) {
+                        handleIncomingLocation(loc);
+                    }
+                }
+            }
+        };
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         if (pm != null) {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG);
+            wakeLock.setReferenceCounted(false);
         }
     }
 
@@ -102,7 +127,7 @@ public class LocationService extends Service implements LocationListener {
         lastAcceptedLocation = null;
         consecutiveSpeedRejects = 0;
 
-        renewWakeLock();
+        ensureWakeLockHeld();
         requestLocationUpdates();
         ioHandler.removeCallbacks(heartbeat);
         ioHandler.postDelayed(heartbeat, HEARTBEAT_MS);
@@ -117,17 +142,46 @@ public class LocationService extends Service implements LocationListener {
         }
     }
 
-    private void renewWakeLock() {
+    /** Mantiene el WakeLock continuo sin soltarlo en cada heartbeat (evita micro-ventanas de Doze). */
+    private void ensureWakeLockHeld() {
         if (wakeLock == null) return;
-        if (wakeLock.isHeld()) wakeLock.release();
-        wakeLock.acquire(5 * 60 * 1000L);
+        if (!wakeLock.isHeld()) {
+            wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS);
+        }
+    }
+
+    private boolean isGooglePlayAvailable() {
+        try {
+            return GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(this)
+                    == ConnectionResult.SUCCESS;
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     private void requestLocationUpdates() {
+        stopLocationUpdates();
+
+        if (fusedClient != null && isGooglePlayAvailable()) {
+            try {
+                LocationRequest req = new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, MIN_INTERVAL_MS)
+                        .setMinUpdateIntervalMillis(FASTEST_INTERVAL_MS)
+                        .setWaitForAccurateLocation(false)
+                        .build();
+                fusedClient.requestLocationUpdates(req, fusedCallback, ioThread.getLooper());
+                usingFused = true;
+                return;
+            } catch (SecurityException e) {
+                updateNotification("Sin permiso de ubicacion: abri la app");
+                return;
+            } catch (RuntimeException ignored) {
+                // Fallback automático a LocationManager.GPS_PROVIDER si Fused falla
+            }
+        }
+
+        usingFused = false;
         if (locationManager == null) return;
         try {
-            locationManager.removeUpdates(this);
-            // Solo GPS_PROVIDER satelital (sin NETWORK_PROVIDER para evitar saltos a antenas/Wi-Fi)
             locationManager.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER, MIN_INTERVAL_MS, 0f, this, ioThread.getLooper());
         } catch (SecurityException | IllegalArgumentException e) {
@@ -135,10 +189,25 @@ public class LocationService extends Service implements LocationListener {
         }
     }
 
+    private void stopLocationUpdates() {
+        if (fusedClient != null && fusedCallback != null) {
+            try {
+                fusedClient.removeLocationUpdates(fusedCallback);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        if (locationManager != null) {
+            try {
+                locationManager.removeUpdates(this);
+            } catch (SecurityException ignored) {
+            }
+        }
+    }
+
     private final Runnable heartbeat = new Runnable() {
         @Override
         public void run() {
-            renewWakeLock();
+            ensureWakeLockHeld();
             long ref = Math.max(lastFixAtMs, startedAtMs);
             if (System.currentTimeMillis() - ref > SIGNAL_LOST_MS) {
                 signalLost = true;
@@ -151,6 +220,12 @@ public class LocationService extends Service implements LocationListener {
 
     @Override
     public void onLocationChanged(@NonNull Location l) {
+        if (!usingFused) {
+            handleIncomingLocation(l);
+        }
+    }
+
+    private void handleIncomingLocation(@NonNull Location l) {
         if (!l.hasAccuracy() || l.getAccuracy() > MAX_ACCURACY_M) return;
         if (isMock(l)) return;
         if (SystemClock.elapsedRealtimeNanos() - l.getElapsedRealtimeNanos() > MAX_FIX_AGE_NS) return;
@@ -175,6 +250,7 @@ public class LocationService extends Service implements LocationListener {
         }
 
         try {
+            if (journal == null) return;
             journal.append(l);
             lastAcceptedLocation = l;
             lastFixAtMs = System.currentTimeMillis();
@@ -249,12 +325,7 @@ public class LocationService extends Service implements LocationListener {
     public void onDestroy() {
         super.onDestroy();
         if (ioHandler != null) ioHandler.removeCallbacksAndMessages(null);
-        if (locationManager != null) {
-            try {
-                locationManager.removeUpdates(this);
-            } catch (SecurityException ignored) {
-            }
-        }
+        stopLocationUpdates();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         if (ioThread != null) ioThread.quitSafely();
     }
