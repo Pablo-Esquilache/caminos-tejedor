@@ -48,6 +48,7 @@ import { getMapStyle } from '../lib/mapStyle';
 import { OperatorLiveMap } from './OperatorLiveMap';
 import { compressClaimPhoto } from '../lib/imageCompression';
 import {
+  belongsToUser,
   getCachedOperatorTasks,
   getCachedStaffCatalogs,
   listOutboxInterventions,
@@ -211,6 +212,8 @@ export const OperatorWorkspace: React.FC<OperatorWorkspaceProps> = ({
   const opSessionIdRef = useRef<string | null>(null);
   const nativeSeqRef = useRef<number>(0);
 
+  const operatorActiveWorkKey = `${OP_ACTIVE_WORK_KEY}_${userId}`;
+
   const persistOperatorSessionMeta = (
     sid: string | null,
     work: typeof activeWork,
@@ -220,11 +223,12 @@ export const OperatorWorkspace: React.FC<OperatorWorkspaceProps> = ({
   ) => {
     try {
       if (!sid || !work) {
-        localStorage.removeItem(OP_ACTIVE_WORK_KEY);
+        localStorage.removeItem(operatorActiveWorkKey);
       } else {
         localStorage.setItem(
-          OP_ACTIVE_WORK_KEY,
+          operatorActiveWorkKey,
           JSON.stringify({
+            owner_user_id: userId,
             sid,
             activeWork: work,
             startedAtIso: startedIso,
@@ -247,7 +251,7 @@ export const OperatorWorkspace: React.FC<OperatorWorkspaceProps> = ({
       if (Array.isArray(tasksData)) {
         const list = tasksData as InterventionSummary[];
         setTasks(list);
-        saveCachedOperatorTasks(list).catch(() => {});
+        saveCachedOperatorTasks(list, userId).catch(() => {});
       }
       if (catData) {
         const cats = {
@@ -258,12 +262,12 @@ export const OperatorWorkspace: React.FC<OperatorWorkspaceProps> = ({
         setWorkTypes(cats.work_types);
         setMachines(cats.machines);
         setOperators(cats.operators);
-        saveCachedStaffCatalogs(cats).catch(() => {});
+        saveCachedStaffCatalogs(cats, userId).catch(() => {});
       }
     } else {
       const [cachedTasks, cachedCats] = await Promise.all([
-        getCachedOperatorTasks(),
-        getCachedStaffCatalogs(),
+        getCachedOperatorTasks(userId),
+        getCachedStaffCatalogs(userId),
       ]);
       setTasks(cachedTasks);
       if (cachedCats) {
@@ -277,7 +281,7 @@ export const OperatorWorkspace: React.FC<OperatorWorkspaceProps> = ({
   };
 
   const refreshOutbox = async () => {
-    const pending = await listOutboxInterventions();
+    const pending = await listOutboxInterventions(userId);
     setOutboxList(pending);
     onSyncPendingChange?.(pending.length);
     return pending;
@@ -286,6 +290,9 @@ export const OperatorWorkspace: React.FC<OperatorWorkspaceProps> = ({
   const syncSingleOutboxItem = async (
     item: PendingInterventionOutboxItem
   ): Promise<{ ok: boolean; error?: string }> => {
+    if (!belongsToUser(item, userId)) {
+      return { ok: false, error: 'Elemento perteneciente a otra cuenta' };
+    }
     const uploadedPhotos: Array<{ storage_path: string; thumb_path: string }> = [];
     const targetFolderId = item.intervention_id || item.session_id;
 
@@ -690,12 +697,12 @@ export const OperatorWorkspace: React.FC<OperatorWorkspaceProps> = ({
   };
 
   useEffect(() => {
-    // Recuperar sesión de trabajo lineal activa si la app se reinició en medio del campo
-    const rawSaved = localStorage.getItem(OP_ACTIVE_WORK_KEY);
+    // Recuperar sesión de trabajo lineal activa perteneciente a este operario
+    const rawSaved = localStorage.getItem(operatorActiveWorkKey);
     if (rawSaved) {
       try {
         const saved = JSON.parse(rawSaved);
-        if (saved && saved.sid && saved.activeWork) {
+        if (saved && saved.owner_user_id === userId && saved.sid && saved.activeWork) {
           opSessionIdRef.current = saved.sid;
           nativeSeqRef.current = 0;
           const extraMs = saved.lastResumedAt ? Math.max(0, Date.now() - saved.lastResumedAt) : 0;
@@ -1347,6 +1354,7 @@ export const OperatorWorkspace: React.FC<OperatorWorkspaceProps> = ({
 
     const outboxItem: PendingInterventionOutboxItem = {
       session_id: sessionId,
+      owner_user_id: userId,
       intervention_id: finalInterventionId,
       action: activeWork.executionMode === 'punctual' ? 'submit' : finishAction,
       execution_mode: activeWork.executionMode,

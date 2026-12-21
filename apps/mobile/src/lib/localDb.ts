@@ -12,7 +12,8 @@ const DB_NAME = 'caminos_tejedor_local_db';
 const DB_VERSION = 3;
 
 export interface ActiveRecordingSession {
-  id: string; // 'current'
+  id: string; // 'current:<userId>'
+  owner_user_id?: string;
   tripUuid: string;
   status: 'recording' | 'paused' | 'confirming';
   startedAt: string; // ISO
@@ -26,6 +27,7 @@ export interface ActiveRecordingSession {
 
 export interface PendingTripOutboxItem {
   id: string; // UUID generated on device
+  owner_user_id?: string;
   original_name: string;
   started_at: string;
   ended_at: string;
@@ -40,6 +42,7 @@ export interface PendingTripOutboxItem {
 
 export interface PendingClaimOutboxItem {
   id: string; // UUID generated on device
+  owner_user_id?: string;
   title: string;
   description: string;
   category_id: string;
@@ -61,6 +64,7 @@ export interface PendingClaimOutboxItem {
 
 export interface PendingInterventionOutboxItem {
   session_id: string;
+  owner_user_id?: string;
   intervention_id: string | null;
   action: 'suspend' | 'submit';
   execution_mode: WorkExecutionMode;
@@ -85,10 +89,22 @@ export interface PendingInterventionOutboxItem {
 }
 
 export interface StaffCatalogsCache {
-  id: 'current';
+  id: string;
+  owner_user_id?: string;
   work_types: WorkTypeItem[];
   machines: MachineItem[];
   operators: OperatorItem[];
+}
+
+export function belongsToUser(
+  item: { owner_user_id?: string } | null | undefined,
+  userId?: string
+): boolean {
+  return Boolean(item && userId && item.owner_user_id === userId);
+}
+
+export function activeSessionKey(userId: string): string {
+  return `current:${userId}`;
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -131,9 +147,12 @@ export async function saveActiveRecordingSession(
   session: ActiveRecordingSession
 ): Promise<void> {
   const db = await openDb();
+  const normalized: ActiveRecordingSession = session.owner_user_id
+    ? { ...session, id: activeSessionKey(session.owner_user_id) }
+    : session;
   return new Promise((resolve, reject) => {
     const tx = db.transaction('active_session', 'readwrite');
-    tx.objectStore('active_session').put(session);
+    tx.objectStore('active_session').put(normalized);
     tx.oncomplete = () => {
       db.close();
       resolve();
@@ -145,14 +164,18 @@ export async function saveActiveRecordingSession(
   });
 }
 
-export async function getActiveRecordingSession(): Promise<ActiveRecordingSession | null> {
+export async function getActiveRecordingSession(
+  ownerUserId?: string
+): Promise<ActiveRecordingSession | null> {
+  if (!ownerUserId) return null;
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction('active_session', 'readonly');
-    const req = tx.objectStore('active_session').get('current');
+    const req = tx.objectStore('active_session').get(activeSessionKey(ownerUserId));
     req.onsuccess = () => {
       db.close();
-      resolve((req.result as ActiveRecordingSession) || null);
+      const found = (req.result as ActiveRecordingSession) || null;
+      resolve(belongsToUser(found, ownerUserId) ? found : null);
     };
     req.onerror = () => {
       db.close();
@@ -161,11 +184,12 @@ export async function getActiveRecordingSession(): Promise<ActiveRecordingSessio
   });
 }
 
-export async function clearActiveRecordingSession(): Promise<void> {
+export async function clearActiveRecordingSession(ownerUserId?: string): Promise<void> {
   const db = await openDb();
+  const key = ownerUserId ? activeSessionKey(ownerUserId) : 'current';
   return new Promise((resolve, reject) => {
     const tx = db.transaction('active_session', 'readwrite');
-    tx.objectStore('active_session').delete('current');
+    tx.objectStore('active_session').delete(key);
     tx.oncomplete = () => {
       db.close();
       resolve();
@@ -196,14 +220,18 @@ export async function saveTripToOutbox(item: PendingTripOutboxItem): Promise<voi
   });
 }
 
-export async function listOutboxTrips(): Promise<PendingTripOutboxItem[]> {
+export async function listOutboxTrips(
+  ownerUserId?: string
+): Promise<PendingTripOutboxItem[]> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction('outbox_trips', 'readonly');
     const req = tx.objectStore('outbox_trips').getAll();
     req.onsuccess = () => {
       db.close();
-      const items = (req.result as PendingTripOutboxItem[]) || [];
+      const all = (req.result as PendingTripOutboxItem[]) || [];
+      const items =
+        ownerUserId !== undefined ? all.filter((item) => belongsToUser(item, ownerUserId)) : all;
       items.sort((a, b) => b.created_at.localeCompare(a.created_at));
       resolve(items);
     };
@@ -249,14 +277,18 @@ export async function saveClaimToOutbox(item: PendingClaimOutboxItem): Promise<v
   });
 }
 
-export async function listOutboxClaims(): Promise<PendingClaimOutboxItem[]> {
+export async function listOutboxClaims(
+  ownerUserId?: string
+): Promise<PendingClaimOutboxItem[]> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction('outbox_claims', 'readonly');
     const req = tx.objectStore('outbox_claims').getAll();
     req.onsuccess = () => {
       db.close();
-      const items = (req.result as PendingClaimOutboxItem[]) || [];
+      const all = (req.result as PendingClaimOutboxItem[]) || [];
+      const items =
+        ownerUserId !== undefined ? all.filter((item) => belongsToUser(item, ownerUserId)) : all;
       items.sort((a, b) => b.created_at.localeCompare(a.created_at));
       resolve(items);
     };
@@ -328,14 +360,17 @@ export async function getCachedCategories(): Promise<ClaimCategory[]> {
 /**
  * Caché offline de tareas asignadas y catálogos para el Operario Vial (Fase 11)
  */
-export async function saveCachedOperatorTasks(tasks: InterventionSummary[]): Promise<void> {
+export async function saveCachedOperatorTasks(
+  tasks: InterventionSummary[],
+  ownerUserId?: string
+): Promise<void> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction('cached_operator_tasks', 'readwrite');
     const store = tx.objectStore('cached_operator_tasks');
     store.clear();
     for (const t of tasks) {
-      store.put(t);
+      store.put(ownerUserId ? { ...t, owner_user_id: ownerUserId } : t);
     }
     tx.oncomplete = () => {
       db.close();
@@ -348,14 +383,19 @@ export async function saveCachedOperatorTasks(tasks: InterventionSummary[]): Pro
   });
 }
 
-export async function getCachedOperatorTasks(): Promise<InterventionSummary[]> {
+export async function getCachedOperatorTasks(
+  ownerUserId?: string
+): Promise<InterventionSummary[]> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction('cached_operator_tasks', 'readonly');
     const req = tx.objectStore('cached_operator_tasks').getAll();
     req.onsuccess = () => {
       db.close();
-      resolve((req.result as InterventionSummary[]) || []);
+      const rows = (req.result as Array<InterventionSummary & { owner_user_id?: string }>) || [];
+      const filtered =
+        ownerUserId !== undefined ? rows.filter((t) => belongsToUser(t, ownerUserId)) : rows;
+      resolve(filtered);
     };
     req.onerror = () => {
       db.close();
@@ -365,12 +405,14 @@ export async function getCachedOperatorTasks(): Promise<InterventionSummary[]> {
 }
 
 export async function saveCachedStaffCatalogs(
-  catalogs: Omit<StaffCatalogsCache, 'id'>
+  catalogs: Omit<StaffCatalogsCache, 'id' | 'owner_user_id'>,
+  ownerUserId?: string
 ): Promise<void> {
   const db = await openDb();
+  const id = ownerUserId ? `catalogs:${ownerUserId}` : 'current';
   return new Promise((resolve, reject) => {
     const tx = db.transaction('cached_staff_catalogs', 'readwrite');
-    tx.objectStore('cached_staff_catalogs').put({ id: 'current', ...catalogs });
+    tx.objectStore('cached_staff_catalogs').put({ id, owner_user_id: ownerUserId, ...catalogs });
     tx.oncomplete = () => {
       db.close();
       resolve();
@@ -382,14 +424,22 @@ export async function saveCachedStaffCatalogs(
   });
 }
 
-export async function getCachedStaffCatalogs(): Promise<StaffCatalogsCache | null> {
+export async function getCachedStaffCatalogs(
+  ownerUserId?: string
+): Promise<StaffCatalogsCache | null> {
   const db = await openDb();
+  const id = ownerUserId ? `catalogs:${ownerUserId}` : 'current';
   return new Promise((resolve, reject) => {
     const tx = db.transaction('cached_staff_catalogs', 'readonly');
-    const req = tx.objectStore('cached_staff_catalogs').get('current');
+    const req = tx.objectStore('cached_staff_catalogs').get(id);
     req.onsuccess = () => {
       db.close();
-      resolve((req.result as StaffCatalogsCache) || null);
+      const found = (req.result as StaffCatalogsCache) || null;
+      if (ownerUserId !== undefined && !belongsToUser(found, ownerUserId)) {
+        resolve(null);
+        return;
+      }
+      resolve(found);
     };
     req.onerror = () => {
       db.close();
@@ -419,14 +469,18 @@ export async function saveInterventionToOutbox(
   });
 }
 
-export async function listOutboxInterventions(): Promise<PendingInterventionOutboxItem[]> {
+export async function listOutboxInterventions(
+  ownerUserId?: string
+): Promise<PendingInterventionOutboxItem[]> {
   const db = await openDb();
   return new Promise((resolve, reject) => {
     const tx = db.transaction('outbox_interventions', 'readonly');
     const req = tx.objectStore('outbox_interventions').getAll();
     req.onsuccess = () => {
       db.close();
-      const items = (req.result as PendingInterventionOutboxItem[]) || [];
+      const all = (req.result as PendingInterventionOutboxItem[]) || [];
+      const items =
+        ownerUserId !== undefined ? all.filter((item) => belongsToUser(item, ownerUserId)) : all;
       items.sort((a, b) => b.created_at.localeCompare(a.created_at));
       resolve(items);
     };

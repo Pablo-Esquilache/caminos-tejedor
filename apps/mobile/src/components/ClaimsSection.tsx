@@ -32,6 +32,7 @@ import {
   type CompressedPhotoResult,
 } from '../lib/imageCompression';
 import {
+  belongsToUser,
   getCachedCategories,
   listOutboxClaims,
   removeClaimFromOutbox,
@@ -76,6 +77,9 @@ export async function syncSingleClaimOutboxItem(
   item: PendingClaimOutboxItem,
   onAlertResult?: (published: boolean, reason: string | null) => void
 ): Promise<boolean> {
+  if (!belongsToUser(item, userId)) {
+    return false;
+  }
   if (inFlightClaimIds.has(item.id)) {
     return false;
   }
@@ -256,7 +260,7 @@ export const ClaimsSection: React.FC<ClaimsSectionProps> = ({
 
   const loadClaimsList = async (pageIdx: number, replace = false) => {
     setLoadingList(true);
-    const localPending = await listOutboxClaims();
+    const localPending = await listOutboxClaims(userId);
     setOutboxClaims(localPending);
 
     if (navigator.onLine) {
@@ -440,6 +444,7 @@ export const ClaimsSection: React.FC<ClaimsSectionProps> = ({
 
     const outboxItem: PendingClaimOutboxItem = {
       id: claimUuid,
+      owner_user_id: userId,
       title: cleanTitle,
       description: description.trim(),
       category_id: selectedCategoryId,

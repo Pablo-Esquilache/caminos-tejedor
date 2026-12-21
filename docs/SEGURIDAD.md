@@ -83,3 +83,6 @@
 6. **Firma Release Definitiva de Android (`build.gradle` + `.github/workflows/build-apk.yml`):**
    - Keystore PKCS12 fija almacenada únicamente fuera del repositorio y en GitHub Actions Secrets (`*.jks`, `*.keystore`, `*.p12` ignorados en `.gitignore`).
    - El workflow falla si falta algún secret, elimina `/tmp/release.jks` siempre (`if: always()`), y valida la firma con `apksigner verify` comparando la huella SHA-256 contra el certificado definitivo esperado antes de publicar el release.
+7. **Aislamiento de datos offline por cuenta (`apps/mobile/src/lib/localDb.ts`):**
+   - Todas las estructuras persistidas localmente (`ActiveRecordingSession`, `PendingTripOutboxItem`, `PendingClaimOutboxItem`, `PendingInterventionOutboxItem`, cachés de operario y sesión activa de operario en `localStorage`) se etiquetan con `owner_user_id` y claves separadas por usuario.
+   - Al sincronizar o recuperar sesiones, solo se leen y envían los ítems cuyo `owner_user_id` coincide exactamente con el usuario autenticado; cerrar sesión detiene el GPS y limpia el estado en memoria preservando los datos pendientes bajo su propietario original.

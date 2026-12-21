@@ -61,6 +61,7 @@ public class LocationService extends Service implements LocationListener {
     private FusedLocationProviderClient fusedClient;
     private LocationCallback fusedCallback;
     private boolean usingFused = false;
+    private volatile boolean destroyed = false;
     private PowerManager.WakeLock wakeLock;
     private HandlerThread ioThread;
     private Handler ioHandler;
@@ -159,6 +160,17 @@ public class LocationService extends Service implements LocationListener {
         }
     }
 
+    private void startLegacyGpsFallback() {
+        usingFused = false;
+        if (destroyed || locationManager == null || ioThread == null || !ioThread.isAlive()) return;
+        try {
+            locationManager.requestLocationUpdates(
+                    LocationManager.GPS_PROVIDER, MIN_INTERVAL_MS, 0f, this, ioThread.getLooper());
+        } catch (SecurityException | IllegalArgumentException e) {
+            updateNotification("Sin permiso de ubicacion: abri la app");
+        }
+    }
+
     private void requestLocationUpdates() {
         stopLocationUpdates();
 
@@ -168,25 +180,24 @@ public class LocationService extends Service implements LocationListener {
                         .setMinUpdateIntervalMillis(FASTEST_INTERVAL_MS)
                         .setWaitForAccurateLocation(false)
                         .build();
-                fusedClient.requestLocationUpdates(req, fusedCallback, ioThread.getLooper());
                 usingFused = true;
+                fusedClient.requestLocationUpdates(req, fusedCallback, ioThread.getLooper())
+                        .addOnFailureListener(e -> {
+                            if (!destroyed) {
+                                startLegacyGpsFallback();
+                            }
+                        });
                 return;
             } catch (SecurityException e) {
+                usingFused = false;
                 updateNotification("Sin permiso de ubicacion: abri la app");
                 return;
             } catch (RuntimeException ignored) {
-                // Fallback automático a LocationManager.GPS_PROVIDER si Fused falla
+                // Fallback automático a LocationManager.GPS_PROVIDER si Fused falla sincrónicamente
             }
         }
 
-        usingFused = false;
-        if (locationManager == null) return;
-        try {
-            locationManager.requestLocationUpdates(
-                    LocationManager.GPS_PROVIDER, MIN_INTERVAL_MS, 0f, this, ioThread.getLooper());
-        } catch (SecurityException | IllegalArgumentException e) {
-            updateNotification("Sin permiso de ubicacion: abri la app");
-        }
+        startLegacyGpsFallback();
     }
 
     private void stopLocationUpdates() {
@@ -323,6 +334,7 @@ public class LocationService extends Service implements LocationListener {
 
     @Override
     public void onDestroy() {
+        destroyed = true;
         super.onDestroy();
         if (ioHandler != null) ioHandler.removeCallbacksAndMessages(null);
         stopLocationUpdates();

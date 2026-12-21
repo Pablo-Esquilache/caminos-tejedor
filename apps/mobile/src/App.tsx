@@ -42,9 +42,12 @@ import {
   cleanTrackLoopsAndJitter,
 } from './lib/geo';
 import {
+  activeSessionKey,
+  belongsToUser,
   clearActiveRecordingSession,
   getActiveRecordingSession,
-  listOutboxTrips, listOutboxClaims,
+  listOutboxTrips,
+  listOutboxClaims,
   removeTripFromOutbox,
   saveActiveRecordingSession,
   saveTripToOutbox,
@@ -287,9 +290,10 @@ export const App: React.FC = () => {
       }
     });
 
-    // Recuperar grabación activa si la app se cerró a mitad del camino (incluyendo diario nativo GpsJournal)
-    getActiveRecordingSession().then(async (saved) => {
-      if (!saved) return;
+    const activeUserId = session.user.id;
+    // Recuperar grabación activa perteneciente a esta cuenta si la app se cerró a mitad del camino
+    getActiveRecordingSession(activeUserId).then(async (saved) => {
+      if (!saved || !belongsToUser(saved, activeUserId)) return;
       let baseSession: ActiveRecordingSession = saved;
       if (isNativeGps()) {
         try {
@@ -327,8 +331,7 @@ export const App: React.FC = () => {
       }
     });
 
-    refreshOutbox();
-    refreshOutbox();
+    refreshOutbox(activeUserId);
     loadMyTrips(0, true);
     loadNotifications();
   }, [session?.user?.id]);
@@ -387,16 +390,29 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, []);
 
-  const refreshOutbox = async () => {
-    const items = await listOutboxTrips();
-    const claimItems = await listOutboxClaims();
+  const refreshOutbox = async (explicitUserId?: string) => {
+    const uid = explicitUserId ?? session?.user?.id;
+    if (!uid) {
+      setOutboxItems([]);
+      setOutboxClaimsCount(0);
+      return [];
+    }
+    const items = await listOutboxTrips(uid);
+    const claimItems = await listOutboxClaims(uid);
     setOutboxItems(items);
     setOutboxClaimsCount(claimItems.length);
     return items;
   };
 
-  // Envía un elemento de la cola local a Supabase de forma idempotente
-  const sendOutboxItemToSupabase = async (item: PendingTripOutboxItem): Promise<boolean> => {
+  // Envía un elemento de la cola local a Supabase de forma idempotente (solo si pertenece a la cuenta activa)
+  const sendOutboxItemToSupabase = async (
+    item: PendingTripOutboxItem,
+    activeUserId?: string
+  ): Promise<boolean> => {
+    const uid = activeUserId ?? session?.user?.id;
+    if (!belongsToUser(item, uid)) {
+      return false;
+    }
     const { error } = await supabase.rpc('submit_trip_with_track', {
       p_trip_id: item.id,
       p_original_name: item.original_name,
@@ -423,7 +439,8 @@ export const App: React.FC = () => {
   };
 
   const syncPendingOutbox = async () => {
-    if (!navigator.onLine || syncingOutboxRef.current) return;
+    const activeUserId = session?.user?.id;
+    if (!activeUserId || !navigator.onLine || syncingOutboxRef.current) return;
 
     // Adquirir el bloqueo sincrónicamente antes de cualquier await
     syncingOutboxRef.current = true;
@@ -436,43 +453,41 @@ export const App: React.FC = () => {
     const claimAlertReasons: string[] = [];
 
     try {
-      items = await listOutboxTrips();
-      const initialClaims = await listOutboxClaims();
+      items = await listOutboxTrips(activeUserId);
+      const initialClaims = await listOutboxClaims(activeUserId);
       initialClaimsCount = initialClaims.length;
       if (items.length === 0 && initialClaimsCount === 0) return;
 
       for (const item of items) {
-        const ok = await sendOutboxItemToSupabase(item);
+        const ok = await sendOutboxItemToSupabase(item, activeUserId);
         if (ok) tripsSentCount++;
       }
-      await refreshOutbox();
+      await refreshOutbox(activeUserId);
 
-      if (session?.user?.id) {
-        const claimItems = await listOutboxClaims();
-        for (const cItem of claimItems) {
-          let wasPublished = false;
-          let fallbackReason: string | null = null;
-          const ok = await syncSingleClaimOutboxItem(
-            session.user.id,
-            cItem,
-            (published, reason) => {
-              wasPublished = published;
-              fallbackReason = reason;
-            }
-          );
-          if (ok) {
-            if (wasPublished) {
-              claimsPublishedCount++;
-            } else {
-              claimsPrivateCount++;
-            }
-            if (fallbackReason) {
-              claimAlertReasons.push(fallbackReason);
-            }
+      const claimItems = await listOutboxClaims(activeUserId);
+      for (const cItem of claimItems) {
+        let wasPublished = false;
+        let fallbackReason: string | null = null;
+        const ok = await syncSingleClaimOutboxItem(
+          activeUserId,
+          cItem,
+          (published, reason) => {
+            wasPublished = published;
+            fallbackReason = reason;
+          }
+        );
+        if (ok) {
+          if (wasPublished) {
+            claimsPublishedCount++;
+          } else {
+            claimsPrivateCount++;
+          }
+          if (fallbackReason) {
+            claimAlertReasons.push(fallbackReason);
           }
         }
       }
-      await refreshOutbox();
+      await refreshOutbox(activeUserId);
     } finally {
       syncingOutboxRef.current = false;
       setSyncingOutbox(false);
@@ -505,8 +520,8 @@ export const App: React.FC = () => {
       loadNotifications();
       window.setTimeout(() => setSyncBannerMsg(null), claimAlertReasons.length > 0 ? 8000 : 5500);
     } else if (items.length > 0 || initialClaimsCount > 0) {
-      const freshTrips = await listOutboxTrips();
-      const freshClaims = await listOutboxClaims();
+      const freshTrips = await listOutboxTrips(activeUserId);
+      const freshClaims = await listOutboxClaims(activeUserId);
       const firstErr =
         freshTrips.find((i) => i.last_error)?.last_error ||
         freshClaims.find((i) => i.last_error)?.last_error ||
@@ -824,6 +839,8 @@ export const App: React.FC = () => {
   };
 
   const beginNewRecording = async () => {
+    const activeUserId = session?.user?.id;
+    if (!activeUserId) return;
     simStepRef.current = 0;
     hourlyPromptDoneForHourRef.current = 0;
     highSpeedStartRef.current = null;
@@ -831,7 +848,8 @@ export const App: React.FC = () => {
     setLastFixUrban(false);
     setShowHourlyPrompt(false);
     const newSession: ActiveRecordingSession = {
-      id: 'current',
+      id: activeSessionKey(activeUserId),
+      owner_user_id: activeUserId,
       tripUuid: crypto.randomUUID(),
       status: 'recording',
       startedAt: new Date().toISOString(),
@@ -932,7 +950,7 @@ export const App: React.FC = () => {
     if (oldSessionId && isNativeGps()) {
       await BackgroundGps.clear({ sessionId: oldSessionId }).catch(() => {});
     }
-    await clearActiveRecordingSession();
+    await clearActiveRecordingSession(sessionRef.current?.owner_user_id ?? session?.user?.id);
     sessionRef.current = null;
     setRecordingSession(null);
     setRecoveredNotice(false);
@@ -961,8 +979,10 @@ export const App: React.FC = () => {
     const cleanName = roadNameInput.trim() || 'Camino rural sin nombre';
     const savedTripUuid = recordingSession.tripUuid;
 
+    const activeUserId = recordingSession.owner_user_id ?? session?.user?.id;
     const outboxItem: PendingTripOutboxItem = {
       id: savedTripUuid,
+      owner_user_id: activeUserId,
       original_name: cleanName,
       started_at: recordingSession.startedAt,
       ended_at: endedAt,
@@ -980,13 +1000,13 @@ export const App: React.FC = () => {
     if (isNativeGps()) {
       await BackgroundGps.clear({ sessionId: savedTripUuid }).catch(() => {});
     }
-    await clearActiveRecordingSession();
+    await clearActiveRecordingSession(activeUserId);
     sessionRef.current = null;
     setRecordingSession(null);
 
     // 2. Si hay señal, intentar enviarlo ahora mismo a Supabase
     if (navigator.onLine) {
-      const sent = await sendOutboxItemToSupabase(outboxItem);
+      const sent = await sendOutboxItemToSupabase(outboxItem, activeUserId);
       if (sent) {
         setSyncBannerMsg(
           isAdmin
@@ -1163,7 +1183,14 @@ export const App: React.FC = () => {
   };
 
   const handleLogout = async () => {
-    stopGpsWatchers();
+    await stopNativeSafely();
+    // Limpiar solo el estado en memoria de la sesión activa; los datos pendientes en IndexedDB
+    // quedan preservados bajo su owner_user_id para que no se pierdan ni se mezclen con otra cuenta.
+    sessionRef.current = null;
+    setRecordingSession(null);
+    setRecoveredNotice(false);
+    setOutboxItems([]);
+    setOutboxClaimsCount(0);
     await supabase.auth.signOut();
   };
 

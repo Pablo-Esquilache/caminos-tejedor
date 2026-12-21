@@ -27,21 +27,29 @@ async function deleteStoragePrefixes(supabaseUrl, serviceKey, prefixes) {
   let failedBatches = 0;
   for (let i = 0; i < prefixes.length; i += 100) {
     const chunk = prefixes.slice(i, i + 100);
-    const res = await fetch(`${supabaseUrl}/storage/v1/object/${CACHE_BUCKET}`, {
-      method: 'DELETE',
-      headers: {
-        Authorization: `Bearer ${serviceKey}`,
-        apikey: serviceKey,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ prefixes: chunk }),
-    });
-    if (res.ok) {
-      deleted += chunk.length;
-    } else {
+    try {
+      const res = await fetch(`${supabaseUrl}/storage/v1/object/${CACHE_BUCKET}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${serviceKey}`,
+          apikey: serviceKey,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ prefixes: chunk }),
+      });
+      if (res.ok) {
+        deleted += chunk.length;
+      } else {
+        failedBatches++;
+        console.error(
+          `[cleanup-sentinel-cache] Storage delete batch failed (${res.status}) for ${chunk.length} items.`
+        );
+      }
+    } catch (err) {
       failedBatches++;
+      const msg = err instanceof Error ? err.message : String(err);
       console.error(
-        `[cleanup-sentinel-cache] Storage delete batch failed (${res.status}) for ${chunk.length} items.`
+        `[cleanup-sentinel-cache] Network error deleting batch of ${chunk.length} items: ${msg}`
       );
     }
   }
@@ -62,7 +70,8 @@ export default async function cleanupSentinelCache() {
   }
 
   const cutoffIso = new Date(Date.now() - KEEP_DAYS * 24 * 3600 * 1000).toISOString().slice(0, 10);
-  const toDelete = [];
+  let deleted = 0;
+  let failedBatches = 0;
   const errors = [];
 
   for (const layer of ALLOWED_LAYERS) {
@@ -72,27 +81,45 @@ export default async function cleanupSentinelCache() {
         const dateName = dEntry?.name;
         if (!dateName || !/^\d{4}-\d{2}-\d{2}$/.test(dateName) || dateName >= cutoffIso) continue;
 
-        const zEntries = await listStoragePrefix(supabaseUrl, serviceKey, `${layer}/${dateName}`);
-        for (const zEntry of zEntries) {
-          if (!zEntry?.name) continue;
-          const xEntries = await listStoragePrefix(
-            supabaseUrl,
-            serviceKey,
-            `${layer}/${dateName}/${zEntry.name}`
-          );
-          for (const xEntry of xEntries) {
-            if (!xEntry?.name) continue;
-            const yEntries = await listStoragePrefix(
+        const dateToDelete = [];
+        try {
+          const zEntries = await listStoragePrefix(supabaseUrl, serviceKey, `${layer}/${dateName}`);
+          for (const zEntry of zEntries) {
+            if (!zEntry?.name) continue;
+            const xEntries = await listStoragePrefix(
               supabaseUrl,
               serviceKey,
-              `${layer}/${dateName}/${zEntry.name}/${xEntry.name}`
+              `${layer}/${dateName}/${zEntry.name}`
             );
-            for (const yEntry of yEntries) {
-              if (yEntry?.name && yEntry?.id) {
-                toDelete.push(`${layer}/${dateName}/${zEntry.name}/${xEntry.name}/${yEntry.name}`);
+            for (const xEntry of xEntries) {
+              if (!xEntry?.name) continue;
+              const yEntries = await listStoragePrefix(
+                supabaseUrl,
+                serviceKey,
+                `${layer}/${dateName}/${zEntry.name}/${xEntry.name}`
+              );
+              for (const yEntry of yEntries) {
+                if (yEntry?.name && yEntry?.id) {
+                  dateToDelete.push(
+                    `${layer}/${dateName}/${zEntry.name}/${xEntry.name}/${yEntry.name}`
+                  );
+                }
               }
             }
           }
+
+          // Borrar por fecha a medida que avanza para no perder progreso si se acerca al timeout
+          if (dateToDelete.length > 0) {
+            const res = await deleteStoragePrefixes(supabaseUrl, serviceKey, dateToDelete);
+            deleted += res.deleted;
+            failedBatches += res.failedBatches;
+          }
+        } catch (dateErr) {
+          const msg = dateErr instanceof Error ? dateErr.message : String(dateErr);
+          errors.push(msg);
+          console.error(
+            `[cleanup-sentinel-cache] Error limpiando "${layer}/${dateName}": ${msg}`
+          );
         }
       }
     } catch (err) {
@@ -100,14 +127,6 @@ export default async function cleanupSentinelCache() {
       errors.push(msg);
       console.error(`[cleanup-sentinel-cache] Error recorriendo capa "${layer}": ${msg}`);
     }
-  }
-
-  let deleted = 0;
-  let failedBatches = 0;
-  if (toDelete.length > 0) {
-    const res = await deleteStoragePrefixes(supabaseUrl, serviceKey, toDelete);
-    deleted = res.deleted;
-    failedBatches = res.failedBatches;
   }
 
   const hasFailures = errors.length > 0 || failedBatches > 0;
