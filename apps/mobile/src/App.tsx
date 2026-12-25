@@ -265,6 +265,8 @@ export const App: React.FC = () => {
     if (!session?.user) {
       setIsAdmin(false);
       setUserRole('user');
+      setNotifications([]);
+      setCommunityAlerts([]);
       return;
     }
 
@@ -273,6 +275,7 @@ export const App: React.FC = () => {
     if (cachedRole) {
       setUserRole(cachedRole);
       setIsAdmin(cachedRole === 'admin');
+      if (cachedRole !== 'user') setCommunityAlerts([]);
       if (cachedRole === 'operator') setActiveTab('tasks');
     }
 
@@ -282,6 +285,11 @@ export const App: React.FC = () => {
         localStorage.setItem(roleCacheKey, resolvedRole);
         setUserRole(resolvedRole);
         setIsAdmin(resolvedRole === 'admin');
+        if (resolvedRole !== 'user') {
+          setCommunityAlerts([]);
+        } else if (cachedRole !== 'user') {
+          loadNotifications('user');
+        }
         if (resolvedRole === 'operator') {
           setActiveTab('tasks');
         } else if (activeTab === 'tasks') {
@@ -333,7 +341,7 @@ export const App: React.FC = () => {
 
     refreshOutbox(activeUserId);
     loadMyTrips(0, true);
-    loadNotifications();
+    loadNotifications(cachedRole ?? undefined);
   }, [session?.user?.id]);
 
   // 2. Escuchar estado de conexión (Online / Offline) y sincronizar al volver la señal
@@ -1031,8 +1039,9 @@ export const App: React.FC = () => {
     window.setTimeout(() => setSyncBannerMsg(null), 7000);
   };
 
-  const loadNotifications = async () => {
+  const loadNotifications = async (roleOverride?: AppUserRole) => {
     if (!session?.user) return;
+    const effectiveRole = roleOverride ?? userRole;
     setNotificationsLoading(true);
     const { data, error } = await supabase
       .from('notifications')
@@ -1044,13 +1053,18 @@ export const App: React.FC = () => {
       setNotifications(data as NotificationItem[]);
     }
 
-    // Cargar alertas comunitarias recientes (excluyendo propias) sin generar filas por usuario
-    const { data: pubData, error: pubErr } = await supabase.rpc('get_recent_public_alerts', {
-      p_limit: 25,
-    });
-    if (!pubErr && Array.isArray(pubData?.items)) {
-      const others = (pubData.items as PublicAlertItem[]).filter((a) => !a.is_mine);
-      setCommunityAlerts(others);
+    // Las alertas comunitarias en Avisos solo corresponden a vecinos ('user');
+    // operarios y administradores reciben únicamente notificaciones de su rol.
+    if (effectiveRole === 'user') {
+      const { data: pubData, error: pubErr } = await supabase.rpc('get_recent_public_alerts', {
+        p_limit: 25,
+      });
+      if (!pubErr && Array.isArray(pubData?.items)) {
+        const others = (pubData.items as PublicAlertItem[]).filter((a) => !a.is_mine);
+        setCommunityAlerts(others);
+      }
+    } else {
+      setCommunityAlerts([]);
     }
 
     setNotificationsLoading(false);
@@ -2071,17 +2085,17 @@ export const App: React.FC = () => {
           <div className="tab-pane">
             <NotificationsView
               notifications={notifications}
-              communityAlerts={communityAlerts}
+              communityAlerts={userRole === 'user' ? communityAlerts : []}
               communityAlertsSeenAt={communityAlertsSeenAt}
               loading={notificationsLoading}
-              onRefresh={loadNotifications}
+              onRefresh={() => loadNotifications()}
               onMarkOneRead={handleMarkOneRead}
               onMarkAllRead={() => {
                 void handleMarkAllRead();
-                markCommunityAlertsSeen();
+                if (userRole === 'user') markCommunityAlertsSeen();
               }}
               onOpenAlertsMap={() => {
-                markCommunityAlertsSeen();
+                if (userRole === 'user') markCommunityAlertsSeen();
                 setActiveTab('map');
               }}
             />
@@ -2181,13 +2195,16 @@ export const App: React.FC = () => {
           <div className="nav-icon-wrap">
             <Bell size={20} />
             {(() => {
+              const unreadCommunity =
+                userRole === 'user'
+                  ? communityAlerts.filter(
+                      (a) =>
+                        new Date(a.alert_published_at || a.created_at).getTime() >
+                        communityAlertsSeenAt
+                    ).length
+                  : 0;
               const unreadTotal =
-                notifications.filter((n) => !n.is_read).length +
-                communityAlerts.filter(
-                  (a) =>
-                    new Date(a.alert_published_at || a.created_at).getTime() >
-                    communityAlertsSeenAt
-                ).length;
+                notifications.filter((n) => !n.is_read).length + unreadCommunity;
               return unreadTotal > 0 ? (
                 <span className="nav-unread-badge">{unreadTotal}</span>
               ) : null;
