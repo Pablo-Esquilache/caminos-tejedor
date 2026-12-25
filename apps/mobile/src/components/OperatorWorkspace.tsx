@@ -501,32 +501,57 @@ export const OperatorWorkspace: React.FC<OperatorWorkspaceProps> = ({
     };
   }, [previewTaskId]);
 
-  const fetchPreviewPosition = async (): Promise<[number, number] | null> => {
-    try {
-      const pos = await Geolocation.getCurrentPosition({
-        enableHighAccuracy: false,
-        timeout: 10000,
-        maximumAge: 60000,
-      });
-      if (pos?.coords) {
-        return [pos.coords.longitude, pos.coords.latitude];
+  const previewWatchIdRef = useRef<string | null>(null);
+  const previewHasAccurateFixRef = useRef(false);
+
+  const stopPreviewWatch = async () => {
+    const id = previewWatchIdRef.current;
+    previewWatchIdRef.current = null;
+    if (id) {
+      try {
+        await Geolocation.clearWatch({ id });
+      } catch {
+        // Ignorar si ya fue liberado
       }
-    } catch {
-      // Reintentar una vez con alta precisión si falló el primer fix
     }
+  };
+
+  const startPreviewWatch = async (isCancelled?: () => boolean) => {
+    await stopPreviewWatch();
+    previewHasAccurateFixRef.current = false;
     try {
-      const pos = await Geolocation.getCurrentPosition({
-        enableHighAccuracy: true,
-        timeout: 10000,
-        maximumAge: 60000,
-      });
-      if (pos?.coords) {
-        return [pos.coords.longitude, pos.coords.latitude];
+      const watchId = await Geolocation.watchPosition(
+        {
+          enableHighAccuracy: true,
+          timeout: 15000,
+          maximumAge: 0,
+        },
+        (pos, err) => {
+          if (isCancelled?.() || err || !pos?.coords) return;
+          const { latitude, longitude, accuracy } = pos.coords;
+          if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
+          // Evitar saltos bruscos de antena celular (>150 m) si ya tenemos un fix GPS preciso
+          if (
+            typeof accuracy === 'number' &&
+            accuracy > 150 &&
+            previewHasAccurateFixRef.current
+          ) {
+            return;
+          }
+          if (typeof accuracy === 'number' && accuracy <= 50) {
+            previewHasAccurateFixRef.current = true;
+          }
+          setPreviewCurrentLoc([longitude, latitude]);
+        }
+      );
+      if (isCancelled?.()) {
+        await Geolocation.clearWatch({ id: watchId }).catch(() => {});
+        return;
       }
+      previewWatchIdRef.current = watchId;
     } catch {
-      // Fallback silencioso si no hay señal GPS
+      // Fallback silencioso si no hay soporte o señal GPS
     }
-    return null;
   };
 
   const handleRequestPreviewLocation = async () => {
@@ -536,20 +561,18 @@ export const OperatorWorkspace: React.FC<OperatorWorkspaceProps> = ({
         return;
       }
       setPreviewLocNeedsPerm(false);
-      const coords = await fetchPreviewPosition();
-      if (coords) {
-        setPreviewCurrentLoc(coords);
-      }
+      await startPreviewWatch();
     } catch {
       // Ignorar si el usuario cancela o no hay soporte
     }
   };
 
-  // Obtener ubicación actual en silencio para la vista previa (sin pedir permisos ni recrear mapa)
+  // Seguir ubicación GPS actual en vivo mientras el mapa de vista previa esté abierto
   useEffect(() => {
     setPreviewCurrentLoc(null);
     setPreviewLocNeedsPerm(false);
     if (!previewTaskId) {
+      void stopPreviewWatch();
       return;
     }
 
@@ -567,10 +590,7 @@ export const OperatorWorkspace: React.FC<OperatorWorkspaceProps> = ({
           }
           return;
         }
-        const coords = await fetchPreviewPosition();
-        if (!cancelled && coords) {
-          setPreviewCurrentLoc(coords);
-        }
+        await startPreviewWatch(() => cancelled);
       } catch {
         // Fallback silencioso si no hay permiso o señal GPS
       }
@@ -578,6 +598,7 @@ export const OperatorWorkspace: React.FC<OperatorWorkspaceProps> = ({
 
     return () => {
       cancelled = true;
+      void stopPreviewWatch();
     };
   }, [previewTaskId]);
 
