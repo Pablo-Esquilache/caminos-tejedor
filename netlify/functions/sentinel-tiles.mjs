@@ -66,12 +66,26 @@ function validateRecentCalendarDate(dateIso) {
   return { ok: true };
 }
 
+const FETCH_TIMEOUT_COPERNICUS_MS = 8000;
+const FETCH_TIMEOUT_SUPABASE_MS = 5000;
+const FETCH_TIMEOUT_STORAGE_MS = 4000;
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_COPERNICUS_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function getMndwiThresholds() {
   const low = Number(process.env.MNDWI_THRESHOLD_LOW ?? '0.05');
   const high = Number(process.env.MNDWI_THRESHOLD_HIGH ?? '0.25');
   return {
-    low: Number.isFinite(low) ? low : 0.05,
-    high: Number.isFinite(high) ? high : 0.25,
+    low: Number.isFinite(low) && low >= -1 && low <= 1 ? low : 0.05,
+    high: Number.isFinite(high) && high >= -1 && high <= 1 ? high : 0.25,
   };
 }
 
@@ -172,12 +186,21 @@ async function verifyAdminJwt(authHeader) {
     return { ok: true, userId: cached.userId, supabaseUrl, serviceKey };
   }
 
-  const userRes = await fetch(`${supabaseUrl}/auth/v1/user`, {
-    headers: {
-      Authorization: `Bearer ${jwt}`,
-      apikey: serviceKey,
-    },
-  });
+  let userRes;
+  try {
+    userRes = await fetchWithTimeout(
+      `${supabaseUrl}/auth/v1/user`,
+      {
+        headers: {
+          Authorization: `Bearer ${jwt}`,
+          apikey: serviceKey,
+        },
+      },
+      FETCH_TIMEOUT_SUPABASE_MS
+    );
+  } catch {
+    return { ok: false, status: 502, error: 'Timeout verificando sesión con Supabase.' };
+  }
   if (!userRes.ok) {
     return { ok: false, status: 401, error: 'Sesión inválida o expirada.' };
   }
@@ -186,15 +209,21 @@ async function verifyAdminJwt(authHeader) {
     return { ok: false, status: 401, error: 'Usuario no identificado.' };
   }
 
-  const adminRes = await fetch(
-    `${supabaseUrl}/rest/v1/admins?user_id=eq.${encodeURIComponent(user.id)}&select=user_id&limit=1`,
-    {
-      headers: {
-        Authorization: `Bearer ${serviceKey}`,
-        apikey: serviceKey,
+  let adminRes;
+  try {
+    adminRes = await fetchWithTimeout(
+      `${supabaseUrl}/rest/v1/admins?user_id=eq.${encodeURIComponent(user.id)}&select=user_id&limit=1`,
+      {
+        headers: {
+          Authorization: `Bearer ${serviceKey}`,
+          apikey: serviceKey,
+        },
       },
-    }
-  );
+      FETCH_TIMEOUT_SUPABASE_MS
+    );
+  } catch {
+    return { ok: false, status: 502, error: 'Timeout verificando rol de administrador.' };
+  }
   if (!adminRes.ok) {
     return { ok: false, status: 502, error: 'No se pudo verificar rol de administrador.' };
   }
@@ -223,15 +252,19 @@ async function getCopernicusToken() {
     return cachedOAuthToken;
   }
 
-  const res = await fetch(TOKEN_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      grant_type: 'client_credentials',
-      client_id: clientId,
-      client_secret: clientSecret,
-    }),
-  });
+  const res = await fetchWithTimeout(
+    TOKEN_URL,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'client_credentials',
+        client_id: clientId,
+        client_secret: clientSecret,
+      }),
+    },
+    FETCH_TIMEOUT_COPERNICUS_MS
+  );
   if (!res.ok) {
     const err = new Error(`Copernicus OAuth ${res.status}`);
     if (res.status === 400 || res.status === 401) {
@@ -253,12 +286,16 @@ async function getCopernicusToken() {
 
 async function readStorageCache(supabaseUrl, serviceKey, objectPath) {
   try {
-    const res = await fetch(`${supabaseUrl}/storage/v1/object/${CACHE_BUCKET}/${objectPath}`, {
-      headers: {
-        Authorization: `Bearer ${serviceKey}`,
-        apikey: serviceKey,
+    const res = await fetchWithTimeout(
+      `${supabaseUrl}/storage/v1/object/${CACHE_BUCKET}/${objectPath}`,
+      {
+        headers: {
+          Authorization: `Bearer ${serviceKey}`,
+          apikey: serviceKey,
+        },
       },
-    });
+      FETCH_TIMEOUT_STORAGE_MS
+    );
     if (!res.ok) return null;
     return Buffer.from(await res.arrayBuffer());
   } catch {
@@ -268,16 +305,20 @@ async function readStorageCache(supabaseUrl, serviceKey, objectPath) {
 
 async function writeStorageCache(supabaseUrl, serviceKey, objectPath, buffer, contentType) {
   try {
-    await fetch(`${supabaseUrl}/storage/v1/object/${CACHE_BUCKET}/${objectPath}`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${serviceKey}`,
-        apikey: serviceKey,
-        'Content-Type': contentType,
-        'x-upsert': 'true',
+    await fetchWithTimeout(
+      `${supabaseUrl}/storage/v1/object/${CACHE_BUCKET}/${objectPath}`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${serviceKey}`,
+          apikey: serviceKey,
+          'Content-Type': contentType,
+          'x-upsert': 'true',
+        },
+        body: buffer,
       },
-      body: buffer,
-    });
+      FETCH_TIMEOUT_STORAGE_MS
+    );
   } catch {
     // Error de escritura de caché no debe romper la entrega del tile
   }
@@ -339,19 +380,23 @@ export async function handler(event) {
       const token = await getCopernicusToken();
       const now = new Date();
       const from = new Date(now.getTime() - 45 * 86400 * 1000);
-      const res = await fetch(CATALOG_URL, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
+      const res = await fetchWithTimeout(
+        CATALOG_URL,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            bbox,
+            datetime: `${from.toISOString()}/${now.toISOString()}`,
+            collections: ['sentinel-2-l2a'],
+            limit: 40,
+          }),
         },
-        body: JSON.stringify({
-          bbox,
-          datetime: `${from.toISOString()}/${now.toISOString()}`,
-          collections: ['sentinel-2-l2a'],
-          limit: 40,
-        }),
-      });
+        FETCH_TIMEOUT_COPERNICUS_MS
+      );
 
       if (res.status === 429 || res.status === 402) {
         circuitOpenUntil = Date.now() + CIRCUIT_BREAKER_MS;
@@ -454,40 +499,44 @@ export async function handler(event) {
     const startDate = new Date(endDate.getTime() - 4 * 86400 * 1000); // ventana 5 días leastCC
     const bbox3857 = tileToBbox3857(z, x, y);
 
-    const res = await fetch(PROCESS_URL, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json',
-        Accept: layerCfg.mime,
-      },
-      body: JSON.stringify({
-        input: {
-          bounds: {
-            bbox: bbox3857,
-            properties: { crs: 'http://www.opengis.net/def/crs/EPSG/0/3857' },
-          },
-          data: [
-            {
-              type: 'sentinel-2-l2a',
-              dataFilter: {
-                timeRange: {
-                  from: startDate.toISOString(),
-                  to: endDate.toISOString(),
-                },
-                mosaickingOrder: 'leastCC',
-              },
+    const res = await fetchWithTimeout(
+      PROCESS_URL,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: layerCfg.mime,
+        },
+        body: JSON.stringify({
+          input: {
+            bounds: {
+              bbox: bbox3857,
+              properties: { crs: 'http://www.opengis.net/def/crs/EPSG/0/3857' },
             },
-          ],
-        },
-        output: {
-          width: 512,
-          height: 512,
-          responses: [{ identifier: 'default', format: { type: layerCfg.mime } }],
-        },
-        evalscript: layerCfg.evalscript,
-      }),
-    });
+            data: [
+              {
+                type: 'sentinel-2-l2a',
+                dataFilter: {
+                  timeRange: {
+                    from: startDate.toISOString(),
+                    to: endDate.toISOString(),
+                  },
+                  mosaickingOrder: 'leastCC',
+                },
+              },
+            ],
+          },
+          output: {
+            width: 512,
+            height: 512,
+            responses: [{ identifier: 'default', format: { type: layerCfg.mime } }],
+          },
+          evalscript: layerCfg.evalscript,
+        }),
+      },
+      FETCH_TIMEOUT_COPERNICUS_MS
+    );
 
     if (res.status === 429 || res.status === 402) {
       circuitOpenUntil = Date.now() + CIRCUIT_BREAKER_MS;
